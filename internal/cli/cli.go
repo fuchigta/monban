@@ -1,0 +1,501 @@
+// Package cli は monban のサブコマンドを実装する。
+// 入出力・環境変数・時計などは App のフィールドで差し替えられる。
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/fuchigta/monban/internal/config"
+	"github.com/fuchigta/monban/internal/guard"
+	"github.com/fuchigta/monban/internal/hook"
+	"github.com/fuchigta/monban/internal/litellm"
+	"github.com/fuchigta/monban/internal/settings"
+	"github.com/fuchigta/monban/internal/spend"
+	"github.com/fuchigta/monban/internal/state"
+)
+
+// タイムアウト。
+const (
+	hookHTTPTimeout   = 10 * time.Second
+	statusHTTPTimeout = 2 * time.Second
+	checkHTTPTimeout  = 10 * time.Second
+)
+
+// App は CLI の実行環境。
+type App struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+
+	Getenv     func(string) string
+	Now        func() time.Time
+	Sleep      func(ctx context.Context, d time.Duration) error
+	Executable func() (string, error)
+	HomeDir    func() (string, error)
+	Getwd      func() (string, error)
+	// NewFetcher は LiteLLM クライアントを作る。テストではフェイクに差し替える。
+	NewFetcher func(baseURL, apiKey string, timeout time.Duration) spend.Fetcher
+
+	// ConfigPath / StatePath が空なら標準の場所を使う。
+	ConfigPath string
+	StatePath  string
+	// MaxWait は pre フックが sleep で待つ上限（0 なら hook.DefaultMaxWait）。
+	MaxWait time.Duration
+	Version string
+}
+
+// NewApp は実環境用の App を返す。
+func NewApp(version string) *App {
+	return &App{
+		Stdin:      os.Stdin,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
+		Getenv:     os.Getenv,
+		Now:        time.Now,
+		Sleep:      hook.RealSleep,
+		Executable: os.Executable,
+		HomeDir:    os.UserHomeDir,
+		Getwd:      os.Getwd,
+		NewFetcher: func(baseURL, apiKey string, timeout time.Duration) spend.Fetcher {
+			return &litellm.Client{BaseURL: baseURL, APIKey: apiKey, HTTP: &http.Client{Timeout: timeout}}
+		},
+		Version: version,
+	}
+}
+
+const usage = `monban - Claude Code の予算・時間帯の門番
+
+使い方:
+  monban hook pre        PreToolUse フック
+  monban hook post       PostToolUse フック
+  monban statusline      statusline 用の 1 行を出力
+  monban init [--settings <path>] [--project] [--statusline] [--force] [--uninstall]
+                         settings.json にフック設定を組み込む
+  monban check           現在の設定・spend・時間帯の状態を表示
+  monban version         バージョンを表示
+`
+
+// Run はサブコマンドを実行し、終了コードを返す。
+func (a *App) Run(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(a.Stderr, usage)
+		return 2
+	}
+	switch args[0] {
+	case "hook":
+		if len(args) == 2 && args[1] == "pre" {
+			return a.hookPre(ctx)
+		}
+		if len(args) == 2 && args[1] == "post" {
+			return a.hookPost(ctx)
+		}
+		fmt.Fprint(a.Stderr, usage)
+		return 2
+	case "statusline":
+		return a.statusline(ctx)
+	case "init":
+		return a.init(args[1:])
+	case "check":
+		return a.check(ctx)
+	case "version", "--version", "-v":
+		fmt.Fprintf(a.Stdout, "monban %s\n", a.Version)
+		return 0
+	case "help", "--help", "-h":
+		fmt.Fprint(a.Stdout, usage)
+		return 0
+	default:
+		fmt.Fprintf(a.Stderr, "monban: unknown command %q\n\n%s", args[0], usage)
+		return 2
+	}
+}
+
+func (a *App) debugf(format string, args ...any) {
+	if a.Getenv("MONBAN_DEBUG") == "1" {
+		fmt.Fprintf(a.Stderr, "monban: "+format+"\n", args...)
+	}
+}
+
+func (a *App) configPath() (string, error) {
+	if a.ConfigPath != "" {
+		return a.ConfigPath, nil
+	}
+	return config.Path(a.Getenv)
+}
+
+func (a *App) statePath() (string, error) {
+	if a.StatePath != "" {
+		return a.StatePath, nil
+	}
+	return state.DefaultPath()
+}
+
+// offFile はバイパス用ファイルのパス（設定ファイルと同じディレクトリの "off"）。
+func offFile(cfgPath string) string { return filepath.Join(filepath.Dir(cfgPath), "off") }
+
+func (a *App) bypassed(cfgPath string) bool {
+	if a.Getenv("MONBAN_OFF") == "1" {
+		return true
+	}
+	_, err := os.Stat(offFile(cfgPath))
+	return err == nil
+}
+
+func (a *App) guardActive(cfg *config.Config) bool {
+	return cfg.Guard.RequireEnv == "" || a.Getenv(cfg.Guard.RequireEnv) == "1"
+}
+
+// source は予算情報の取得元を作る。予算チェックが無効なら nil。
+func (a *App) source(cfg *config.Config, timeout time.Duration) spend.Source {
+	if !cfg.BudgetEnabled() {
+		return nil
+	}
+	apiKey := a.Getenv(cfg.LiteLLM.APIKeyEnv)
+	sp, err := a.statePath()
+	if err != nil {
+		a.debugf("state path: %v", err)
+	}
+	return &spend.Cached{
+		Fetcher:  a.NewFetcher(cfg.LiteLLM.BaseURL, apiKey, timeout),
+		Store:    state.Store{Path: sp},
+		TTL:      cfg.Budget.CacheTTL(),
+		CacheKey: spend.CacheKeyFor(cfg.LiteLLM.BaseURL, apiKey),
+		Now:      a.Now,
+		Timeout:  timeout,
+	}
+}
+
+// loadForHook はフック共通のガード条件を評価する。nil を返したら何もしない。
+func (a *App) loadForHook() *config.Config {
+	cfgPath, err := a.configPath()
+	if err != nil {
+		a.debugf("config path: %v", err)
+		return nil
+	}
+	if a.bypassed(cfgPath) {
+		a.debugf("bypassed")
+		return nil
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		if !errors.Is(err, config.ErrNotFound) {
+			a.debugf("config %s: %v", cfgPath, err)
+		}
+		return nil
+	}
+	if !a.guardActive(cfg) {
+		a.debugf("guard: %s != 1; inactive", cfg.Guard.RequireEnv)
+		return nil
+	}
+	return cfg
+}
+
+func (a *App) hookPre(ctx context.Context) int {
+	if _, err := hook.ReadInput(a.Stdin); err != nil {
+		a.debugf("hook input: %v", err)
+	}
+	cfg := a.loadForHook()
+	if cfg == nil {
+		return 0
+	}
+	cfgPath, _ := a.configPath()
+	maxWait := a.MaxWait
+	if maxWait == 0 {
+		maxWait = hook.DefaultMaxWait
+	}
+	p := &hook.Pre{
+		Config:   cfg,
+		Source:   a.source(cfg, hookHTTPTimeout),
+		Now:      a.Now,
+		Sleep:    a.Sleep,
+		Bypassed: func() bool { return a.bypassed(cfgPath) },
+		MaxWait:  maxWait,
+		Logf:     a.debugf,
+	}
+	if err := hook.WriteDecision(a.Stdout, p.Run(ctx)); err != nil {
+		a.debugf("write: %v", err)
+	}
+	return 0
+}
+
+func (a *App) hookPost(ctx context.Context) int {
+	in, err := hook.ReadInput(a.Stdin)
+	if err != nil {
+		a.debugf("hook input: %v", err)
+	}
+	cfg := a.loadForHook()
+	if cfg == nil {
+		return 0
+	}
+	sp, err := a.statePath()
+	if err != nil {
+		a.debugf("state path: %v", err)
+		return 0
+	}
+	p := &hook.Post{
+		Config: cfg,
+		Source: a.source(cfg, hookHTTPTimeout),
+		Store:  state.Store{Path: sp},
+		Now:    a.Now,
+		Logf:   a.debugf,
+	}
+	if err := hook.WriteAdditionalContext(a.Stdout, p.Run(ctx, in.SessionID)); err != nil {
+		a.debugf("write: %v", err)
+	}
+	return 0
+}
+
+func (a *App) statusline(ctx context.Context) int {
+	_, _ = io.Copy(io.Discard, io.LimitReader(a.Stdin, 16<<20))
+	fmt.Fprintln(a.Stdout, a.statusText(ctx))
+	return 0
+}
+
+func (a *App) statusText(ctx context.Context) string {
+	cfgPath, err := a.configPath()
+	if err != nil {
+		return ""
+	}
+	if a.bypassed(cfgPath) {
+		return "monban OFF"
+	}
+	cfg, err := config.Load(cfgPath)
+	if errors.Is(err, config.ErrNotFound) {
+		return ""
+	}
+	if err != nil {
+		return "monban config error"
+	}
+	in := hook.StatusInput{Config: cfg, GuardActive: a.guardActive(cfg), Now: a.Now()}
+	if in.GuardActive {
+		if src := a.source(cfg, statusHTTPTimeout); src != nil {
+			info, err := src.Get(ctx, false)
+			if err != nil {
+				in.FetchErr = err
+			} else {
+				in.Info = &info
+			}
+		}
+	}
+	return hook.FormatStatus(in)
+}
+
+func (a *App) init(args []string) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	settingsPath := fs.String("settings", "", "settings.json のパス")
+	project := fs.Bool("project", false, "./.claude/settings.json を対象にする")
+	statusline := fs.Bool("statusline", false, "statusLine も設定する")
+	force := fs.Bool("force", false, "既存の statusLine を上書きする")
+	uninstall := fs.Bool("uninstall", false, "monban の設定を取り除く")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(a.Stderr, "monban init: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if *settingsPath != "" && *project {
+		fmt.Fprintln(a.Stderr, "monban init: --settings と --project は同時に指定できません")
+		return 2
+	}
+
+	path := *settingsPath
+	switch {
+	case *project:
+		wd, err := a.Getwd()
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "monban init: %v\n", err)
+			return 1
+		}
+		path = filepath.Join(wd, ".claude", "settings.json")
+	case path == "":
+		home, err := a.HomeDir()
+		if err != nil {
+			fmt.Fprintf(a.Stderr, "monban init: %v\n", err)
+			return 1
+		}
+		path = filepath.Join(home, ".claude", "settings.json")
+	}
+
+	exe, err := a.Executable()
+	if err == nil {
+		exe, err = filepath.Abs(exe)
+	}
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "monban init: executable path: %v\n", err)
+		return 1
+	}
+
+	res, err := settings.InstallFile(path, settings.Options{
+		Bin:         settings.CommandPath(exe),
+		PreTimeout:  hook.PreHookTimeout,
+		PostTimeout: hook.PostHookTimeout,
+		Statusline:  *statusline,
+		Force:       *force,
+		Uninstall:   *uninstall,
+	})
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "monban init: %v\n", err)
+		return 1
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(a.Stderr, "警告: %s\n", w)
+	}
+	if res.Changed {
+		fmt.Fprintf(a.Stdout, "%s を更新しました（変更前の内容は %s.bak）\n", path, path)
+	} else {
+		fmt.Fprintf(a.Stdout, "%s は変更不要でした\n", path)
+	}
+	if *uninstall {
+		return 0
+	}
+
+	cfgPath, err := a.configPath()
+	if err != nil {
+		fmt.Fprintf(a.Stderr, "monban init: config path: %v\n", err)
+		return 1
+	}
+	if _, err := os.Stat(cfgPath); err == nil {
+		fmt.Fprintf(a.Stdout, "設定ファイル: %s（既存のため変更していません）\n", cfgPath)
+		return 0
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		fmt.Fprintf(a.Stderr, "monban init: %v\n", err)
+		return 1
+	}
+	if err := os.WriteFile(cfgPath, []byte(config.Sample), 0o600); err != nil {
+		fmt.Fprintf(a.Stderr, "monban init: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(a.Stdout, `サンプル設定を作成しました: %s
+
+次の手順:
+  1. 設定ファイルを編集し、[litellm] base_url を実際の LiteLLM の URL にする
+     （予算・禁止時間帯・on_hard / on_window を必要に応じて調整）
+  2. API キーを環境変数で渡す（設定ファイルには書かない）:
+       export LITELLM_API_KEY=sk-...
+  3. monban check で設定と spend の取得を確認する
+`, cfgPath)
+	return 0
+}
+
+func (a *App) check(ctx context.Context) int {
+	out := a.Stdout
+	fmt.Fprintf(out, "monban %s\n", a.Version)
+	cfgPath, err := a.configPath()
+	if err != nil {
+		fmt.Fprintf(out, "設定ファイル: パスを決定できません: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(out, "設定ファイル: %s\n", cfgPath)
+	cfg, err := config.Load(cfgPath)
+	if errors.Is(err, config.ErrNotFound) {
+		fmt.Fprintln(out, "  見つかりません（monban init で作成できます）。フックは何もしません。")
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintf(out, "  設定が不正です: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(out, "  OK")
+
+	now := a.Now()
+	fmt.Fprintf(out, "現在時刻: %s\n", now.Format("2006-01-02 15:04:05 MST (Mon)"))
+
+	// バイパス・ガード
+	off := offFile(cfgPath)
+	_, offErr := os.Stat(off)
+	fmt.Fprintf(out, "バイパス: MONBAN_OFF=%q, %s %s\n", a.Getenv("MONBAN_OFF"), off, map[bool]string{true: "あり", false: "なし"}[offErr == nil])
+	if a.bypassed(cfgPath) {
+		fmt.Fprintln(out, "  → バイパス中: フックは何もしません")
+	}
+	if cfg.Guard.RequireEnv == "" {
+		fmt.Fprintln(out, "ガード: require_env 未設定（全セッションで有効）")
+	} else {
+		fmt.Fprintf(out, "ガード: %s=%q → %s\n", cfg.Guard.RequireEnv, a.Getenv(cfg.Guard.RequireEnv),
+			map[bool]string{true: "有効", false: "無効（このシェルのセッションには適用されません）"}[a.guardActive(cfg)])
+	}
+
+	// 時間帯
+	if len(cfg.Windows) == 0 {
+		fmt.Fprintln(out, "禁止時間帯: なし")
+	} else {
+		fmt.Fprintln(out, "禁止時間帯:")
+		for _, w := range cfg.Windows {
+			days := "毎日"
+			if len(w.Days) > 0 {
+				days = fmt.Sprint(w.Days)
+			}
+			fmt.Fprintf(out, "  %s %s-%s on_window=%s\n", days, w.Start, w.End, w.OnWindow)
+		}
+		if ws := guard.CheckWindows(cfg.Windows, now); ws.Active {
+			mode := "sleep（明けるまで待機）"
+			if ws.Deny {
+				mode = "deny"
+			}
+			fmt.Fprintf(out, "  → 現在は禁止時間帯内: %s まで / %s\n", guard.FormatClock(ws.Until, now), mode)
+		} else {
+			fmt.Fprintln(out, "  → 現在は禁止時間帯外")
+		}
+	}
+
+	// 予算
+	if !cfg.BudgetEnabled() {
+		fmt.Fprintln(out, "予算: litellm.base_url 未設定のためチェックしません")
+		return 0
+	}
+	fmt.Fprintf(out, "予算: base_url=%s on_hard=%s fail_mode=%s cache_ttl=%ds\n",
+		cfg.LiteLLM.BaseURL, cfg.Budget.OnHard, cfg.Budget.FailMode, cfg.Budget.CacheTTLSeconds)
+	if a.Getenv(cfg.LiteLLM.APIKeyEnv) == "" {
+		fmt.Fprintf(out, "  環境変数 %s が空です\n", cfg.LiteLLM.APIKeyEnv)
+	} else {
+		fmt.Fprintf(out, "  環境変数 %s: 設定あり\n", cfg.LiteLLM.APIKeyEnv)
+	}
+	info, err := a.source(cfg, checkHTTPTimeout).Get(ctx, true)
+	if err != nil {
+		fmt.Fprintf(out, "  spend の取得に失敗: %v\n", err)
+		if guard.AllowOnFetchError(cfg.Budget) {
+			fmt.Fprintln(out, "  → fail_mode=open: フックは許可します")
+		} else {
+			fmt.Fprintln(out, "  → fail_mode=closed: フックは deny します")
+		}
+		return 0
+	}
+	maxBudget := "なし"
+	if info.MaxBudget != nil {
+		maxBudget = guard.FormatUSD(*info.MaxBudget)
+	}
+	reset := "なし"
+	if info.BudgetResetAt != nil {
+		reset = info.BudgetResetAt.In(now.Location()).Format("2006-01-02 15:04 MST")
+	}
+	fmt.Fprintf(out, "  spend=%s max_budget=%s budget_reset_at=%s\n", guard.FormatUSD(info.Spend), maxBudget, reset)
+	th := guard.ComputeThresholds(cfg.Budget, info)
+	soft, hard := "なし", "なし"
+	if th.HasSoft {
+		soft = guard.FormatUSD(th.Soft)
+	}
+	if th.HasHard {
+		hard = guard.FormatUSD(th.Hard)
+	}
+	fmt.Fprintf(out, "  ソフト閾値=%s ハード閾値=%s\n", soft, hard)
+	switch {
+	case th.OverHard(info.Spend):
+		fmt.Fprintf(out, "  → ハードリミット到達: %s\n", cfg.Budget.OnHard)
+	case th.OverSoft(info.Spend):
+		fmt.Fprintln(out, "  → ソフトリミット到達: PostToolUse で警告します")
+	case !th.HasHard:
+		fmt.Fprintln(out, "  → max_budget も hard_usd も無いため予算ゲートはありません")
+	default:
+		fmt.Fprintln(out, "  → 予算内")
+	}
+	return 0
+}

@@ -1,0 +1,420 @@
+package hook
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fuchigta/monban/internal/config"
+	"github.com/fuchigta/monban/internal/litellm"
+	"github.com/fuchigta/monban/internal/state"
+)
+
+// fakeClock は Sleep で時刻を進める時計。
+type fakeClock struct {
+	now    time.Time
+	slept  []time.Duration
+	onWake func() // 起きるたびに呼ばれる（状態を変えるため）
+}
+
+func (c *fakeClock) Now() time.Time { return c.now }
+
+func (c *fakeClock) Sleep(_ context.Context, d time.Duration) error {
+	c.slept = append(c.slept, d)
+	c.now = c.now.Add(d)
+	if c.onWake != nil {
+		c.onWake()
+	}
+	return nil
+}
+
+// fakeSource は呼ばれた回数と fresh 指定を記録する。
+type fakeSource struct {
+	info   litellm.KeyInfo
+	err    error
+	calls  int
+	fresh  []bool
+	update func(calls int, s *fakeSource) // 呼ばれるたびに状態を変える
+}
+
+func (s *fakeSource) Get(_ context.Context, fresh bool) (litellm.KeyInfo, error) {
+	s.calls++
+	s.fresh = append(s.fresh, fresh)
+	if s.update != nil {
+		s.update(s.calls, s)
+	}
+	return s.info, s.err
+}
+
+func mustConfig(t *testing.T, toml string) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse(toml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func fp(v float64) *float64 { return &v }
+
+// 2026-12-07 は月曜日。
+var monday10 = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+func newPre(cfg *config.Config, clk *fakeClock, src *fakeSource) *Pre {
+	p := &Pre{
+		Config:   cfg,
+		Now:      clk.Now,
+		Sleep:    clk.Sleep,
+		Bypassed: func() bool { return false },
+		MaxWait:  DefaultMaxWait,
+	}
+	if src != nil {
+		p.Source = src
+	}
+	return p
+}
+
+func TestPreAllowsWithoutWindowsOrBudget(t *testing.T) {
+	clk := &fakeClock{now: monday10}
+	d := newPre(mustConfig(t, ""), clk, nil).Run(context.Background())
+	if !d.Allow {
+		t.Fatalf("want allow, got %+v", d)
+	}
+}
+
+func TestPreWindowDeny(t *testing.T) {
+	cfg := mustConfig(t, `
+[[windows]]
+start = "09:00"
+end = "18:00"
+on_window = "deny"
+`)
+	clk := &fakeClock{now: monday10}
+	d := newPre(cfg, clk, nil).Run(context.Background())
+	if d.Allow {
+		t.Fatal("want deny")
+	}
+	if !strings.Contains(d.Reason, "18:00") {
+		t.Errorf("reason should contain end time: %q", d.Reason)
+	}
+	if len(clk.slept) != 0 {
+		t.Errorf("deny mode should not sleep: %v", clk.slept)
+	}
+}
+
+func TestPreWindowSleepThenAllow(t *testing.T) {
+	cfg := mustConfig(t, `
+[[windows]]
+start = "09:00"
+end = "10:01"
+`)
+	clk := &fakeClock{now: monday10}
+	d := newPre(cfg, clk, nil).Run(context.Background())
+	if !d.Allow {
+		t.Fatalf("want allow after window, got %+v", d)
+	}
+	if clk.now.Before(time.Date(2026, 12, 7, 10, 1, 0, 0, time.UTC)) {
+		t.Errorf("should have slept until window end, now=%v", clk.now)
+	}
+	if len(clk.slept) != 2 || clk.slept[0] != 30*time.Second || clk.slept[1] != 30*time.Second {
+		t.Errorf("slept = %v, want [30s 30s]", clk.slept)
+	}
+}
+
+func TestPreWindowSleepThenBudgetCheck(t *testing.T) {
+	cfg := mustConfig(t, `
+[litellm]
+base_url = "https://litellm.example.com"
+
+[budget]
+on_hard = "deny"
+
+[[windows]]
+start = "09:00"
+end = "10:01"
+`)
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 11, MaxBudget: fp(10)}}
+	d := newPre(cfg, clk, src).Run(context.Background())
+	if d.Allow {
+		t.Fatal("budget should be checked after window ends")
+	}
+	if src.calls != 1 {
+		t.Errorf("source calls = %d", src.calls)
+	}
+}
+
+func TestPreBypassDuringWindowSleep(t *testing.T) {
+	cfg := mustConfig(t, `
+[[windows]]
+start = "09:00"
+end = "18:00"
+`)
+	bypass := false
+	clk := &fakeClock{now: monday10}
+	clk.onWake = func() {
+		if len(clk.slept) == 3 {
+			bypass = true // off ファイルが置かれた
+		}
+	}
+	p := newPre(cfg, clk, nil)
+	p.Bypassed = func() bool { return bypass }
+	d := p.Run(context.Background())
+	if !d.Allow || len(clk.slept) != 3 {
+		t.Fatalf("d=%+v slept=%v", d, clk.slept)
+	}
+}
+
+func TestPreBudgetUnderLimitAllows(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 9.99, MaxBudget: fp(10)}}
+	d := newPre(cfg, clk, src).Run(context.Background())
+	if !d.Allow {
+		t.Fatalf("want allow, got %+v", d)
+	}
+	if len(src.fresh) != 1 || src.fresh[0] {
+		t.Errorf("first fetch should use cache: %v", src.fresh)
+	}
+}
+
+func TestPreBudgetDeny(t *testing.T) {
+	cfg := mustConfig(t, `
+[litellm]
+base_url = "https://litellm.example.com"
+[budget]
+on_hard = "deny"
+`)
+	reset := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 10, MaxBudget: fp(10), BudgetResetAt: &reset}}
+	d := newPre(cfg, clk, src).Run(context.Background())
+	if d.Allow {
+		t.Fatal("want deny")
+	}
+	for _, want := range []string{"$10.00", "2026-12-08 00:00"} {
+		if !strings.Contains(d.Reason, want) {
+			t.Errorf("reason %q missing %q", d.Reason, want)
+		}
+	}
+}
+
+func TestPreBudgetSleepUntilReset(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	reset := monday10.Add(90 * time.Second)
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 12, MaxBudget: fp(10), BudgetResetAt: &reset}}
+	src.update = func(calls int, s *fakeSource) {
+		// リセット時刻を過ぎた後の取得では spend が 0 に戻っている。
+		if clk.now.After(reset) {
+			s.info = litellm.KeyInfo{Spend: 0, MaxBudget: fp(10)}
+		}
+	}
+	d := newPre(cfg, clk, src).Run(context.Background())
+	if !d.Allow {
+		t.Fatalf("want allow after reset, got %+v", d)
+	}
+	// 60s 待ち → リセット+30s まで残り 60s → 再取得で解除。
+	want := []time.Duration{60 * time.Second, 60 * time.Second}
+	if len(clk.slept) != len(want) || clk.slept[0] != want[0] || clk.slept[1] != want[1] {
+		t.Errorf("slept = %v, want %v", clk.slept, want)
+	}
+	if len(src.fresh) != 3 || src.fresh[0] || !src.fresh[1] || !src.fresh[2] {
+		t.Errorf("re-fetch during sleep should be fresh: %v", src.fresh)
+	}
+}
+
+func TestPreBudgetRaisedWhileSleeping(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 10, MaxBudget: fp(10)}}
+	src.update = func(calls int, s *fakeSource) {
+		if calls == 3 {
+			s.info.MaxBudget = fp(20) // 管理者が上限を引き上げた
+		}
+	}
+	d := newPre(cfg, clk, src).Run(context.Background())
+	if !d.Allow || src.calls != 3 {
+		t.Fatalf("d=%+v calls=%d", d, src.calls)
+	}
+}
+
+func TestPreBudgetSleepGivesUpAtMaxWait(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 10, MaxBudget: fp(10)}}
+	p := newPre(cfg, clk, src)
+	p.MaxWait = 150 * time.Second
+	d := p.Run(context.Background())
+	if d.Allow {
+		t.Fatal("want deny at max wait")
+	}
+	if got := clk.now.Sub(monday10); got != 150*time.Second {
+		t.Errorf("waited %v, want 150s", got)
+	}
+}
+
+func TestPreFailMode(t *testing.T) {
+	tests := []struct {
+		name      string
+		failMode  string
+		wantAllow bool
+	}{
+		{"open", "open", true},
+		{"closed", "closed", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n[budget]\nfail_mode = \""+tt.failMode+"\"")
+			clk := &fakeClock{now: monday10}
+			src := &fakeSource{err: errors.New("connection refused")}
+			d := newPre(cfg, clk, src).Run(context.Background())
+			if d.Allow != tt.wantAllow {
+				t.Fatalf("Allow = %v, want %v", d.Allow, tt.wantAllow)
+			}
+			if !tt.wantAllow && !strings.Contains(d.Reason, "connection refused") {
+				t.Errorf("reason = %q", d.Reason)
+			}
+		})
+	}
+}
+
+func TestPreNoMaxBudgetNoGate(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n[budget]\non_hard = \"deny\"")
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 1e6}}
+	if d := newPre(cfg, clk, src).Run(context.Background()); !d.Allow {
+		t.Fatalf("no max_budget and no hard_usd should allow: %+v", d)
+	}
+}
+
+func TestPreCanceledWhileSleeping(t *testing.T) {
+	cfg := mustConfig(t, "[[windows]]\nstart = \"09:00\"\nend = \"18:00\"")
+	clk := &fakeClock{now: monday10}
+	p := newPre(cfg, clk, nil)
+	p.Sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	if d := p.Run(context.Background()); d.Allow {
+		t.Fatal("canceled sleep should deny")
+	}
+}
+
+func TestPost(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	store := state.Store{Path: filepath.Join(t.TempDir(), "state.json")}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 7, MaxBudget: fp(10)}}
+	p := &Post{Config: cfg, Source: src, Store: store, Now: func() time.Time { return monday10 }}
+	ctx := context.Background()
+
+	if got := p.Run(ctx, "s1"); got != "" {
+		t.Fatalf("below soft should not warn: %q", got)
+	}
+
+	src.info.Spend = 8
+	got := p.Run(ctx, "s1")
+	if !strings.Contains(got, "締めに入ってください") || !strings.Contains(got, "$8.00") || !strings.Contains(got, "$10.00") {
+		t.Fatalf("warning = %q", got)
+	}
+	if got := p.Run(ctx, "s1"); got != "" {
+		t.Errorf("second call in same session should not warn: %q", got)
+	}
+	if got := p.Run(ctx, "s2"); got == "" {
+		t.Errorf("another session should be warned")
+	}
+
+	// spend がソフト閾値を下回ったら（リセット後）フラグが消える。
+	src.info.Spend = 1
+	if got := p.Run(ctx, "s1"); got != "" {
+		t.Errorf("below soft should not warn: %q", got)
+	}
+	if _, ok := store.Load().Warned["s1"]; ok {
+		t.Error("warned flag for s1 should be cleared")
+	}
+	src.info.Spend = 9
+	if got := p.Run(ctx, "s1"); got == "" {
+		t.Error("should warn again after flag was cleared")
+	}
+}
+
+func TestPostPrunesOldFlags(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	store := state.Store{Path: filepath.Join(t.TempDir(), "state.json")}
+	_ = store.Update(func(s *state.State) {
+		s.Warned = map[string]time.Time{"old": monday10.Add(-8 * 24 * time.Hour)}
+	})
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 9, MaxBudget: fp(10)}}
+	p := &Post{Config: cfg, Source: src, Store: store, Now: func() time.Time { return monday10 }}
+	p.Run(context.Background(), "new")
+	w := store.Load().Warned
+	if _, ok := w["old"]; ok {
+		t.Error("old flag should be pruned")
+	}
+	if _, ok := w["new"]; !ok {
+		t.Error("new flag should be recorded")
+	}
+}
+
+func TestPostFetchErrorIsSilent(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	p := &Post{Config: cfg, Source: &fakeSource{err: errors.New("down")},
+		Store: state.Store{Path: filepath.Join(t.TempDir(), "s.json")}, Now: time.Now}
+	if got := p.Run(context.Background(), "s"); got != "" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestWriteDecisionDenyFormat(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteDecision(&buf, Deny("理由")); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"理由"}}` + "\n"
+	if buf.String() != want {
+		t.Errorf("got  %s\nwant %s", buf.String(), want)
+	}
+}
+
+func TestWriteDecisionAllowWritesNothing(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteDecision(&buf, Allow()); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("allow should write nothing, got %q", buf.String())
+	}
+}
+
+func TestWriteAdditionalContextFormat(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteAdditionalContext(&buf, "警告 <&>"); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]map[string]string
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	h := got["hookSpecificOutput"]
+	if h["hookEventName"] != "PostToolUse" || h["additionalContext"] != "警告 <&>" || len(h) != 2 {
+		t.Errorf("got %v", got)
+	}
+
+	buf.Reset()
+	_ = WriteAdditionalContext(&buf, "")
+	if buf.Len() != 0 {
+		t.Errorf("empty context should write nothing, got %q", buf.String())
+	}
+}
+
+func TestReadInput(t *testing.T) {
+	in, err := ReadInput(strings.NewReader(`{"session_id":"abc","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}`))
+	if err != nil || in.SessionID != "abc" || in.ToolName != "Bash" {
+		t.Errorf("in=%+v err=%v", in, err)
+	}
+	if _, err := ReadInput(strings.NewReader("garbage")); err == nil {
+		t.Error("garbage should error")
+	}
+}

@@ -1,0 +1,358 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fuchigta/monban/internal/litellm"
+	"github.com/fuchigta/monban/internal/spend"
+)
+
+type fakeFetcher struct {
+	info litellm.KeyInfo
+	err  error
+}
+
+func (f *fakeFetcher) FetchKeyInfo(context.Context) (litellm.KeyInfo, error) { return f.info, f.err }
+
+type testEnv struct {
+	app     *App
+	stdout  *bytes.Buffer
+	stderr  *bytes.Buffer
+	env     map[string]string
+	dir     string
+	fetcher *fakeFetcher
+	slept   []time.Duration
+}
+
+// 2026-12-07 10:00 (月) ローカル時刻固定。
+var testNow = time.Date(2026, 12, 7, 10, 0, 0, 0, time.Local)
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	te := &testEnv{
+		stdout:  &bytes.Buffer{},
+		stderr:  &bytes.Buffer{},
+		env:     map[string]string{},
+		dir:     dir,
+		fetcher: &fakeFetcher{err: errors.New("no network in tests")},
+	}
+	now := testNow
+	te.app = &App{
+		Stdin:  strings.NewReader(`{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Bash"}`),
+		Stdout: te.stdout,
+		Stderr: te.stderr,
+		Getenv: func(k string) string { return te.env[k] },
+		Now:    func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			te.slept = append(te.slept, d)
+			now = now.Add(d)
+			return nil
+		},
+		Executable: func() (string, error) { return filepath.Join(dir, "bin", "monban"), nil },
+		HomeDir:    func() (string, error) { return filepath.Join(dir, "home"), nil },
+		Getwd:      func() (string, error) { return filepath.Join(dir, "proj"), nil },
+		NewFetcher: func(string, string, time.Duration) spend.Fetcher { return te.fetcher },
+		ConfigPath: filepath.Join(dir, "config", "config.toml"),
+		StatePath:  filepath.Join(dir, "cache", "state.json"),
+		Version:    "test",
+	}
+	return te
+}
+
+func (te *testEnv) writeConfig(t *testing.T, toml string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(te.app.ConfigPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(te.app.ConfigPath, []byte(toml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fp(v float64) *float64 { return &v }
+
+func TestHookPreNoConfig(t *testing.T) {
+	te := newTestEnv(t)
+	if code := te.app.Run(context.Background(), []string{"hook", "pre"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if te.stdout.Len() != 0 || te.stderr.Len() != 0 {
+		t.Errorf("stdout=%q stderr=%q", te.stdout, te.stderr)
+	}
+}
+
+const denyWindow = `
+[[windows]]
+start = "09:00"
+end = "18:00"
+on_window = "deny"
+`
+
+func TestHookPreWindowDenyJSON(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, denyWindow)
+	if code := te.app.Run(context.Background(), []string{"hook", "pre"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	var out struct {
+		HookSpecificOutput map[string]string `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(te.stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout is not JSON: %q", te.stdout)
+	}
+	h := out.HookSpecificOutput
+	if h["hookEventName"] != "PreToolUse" || h["permissionDecision"] != "deny" || !strings.Contains(h["permissionDecisionReason"], "18:00") {
+		t.Errorf("output = %v", h)
+	}
+}
+
+func TestHookPreBypass(t *testing.T) {
+	t.Run("env", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.writeConfig(t, denyWindow)
+		te.env["MONBAN_OFF"] = "1"
+		te.app.Run(context.Background(), []string{"hook", "pre"})
+		if te.stdout.Len() != 0 {
+			t.Errorf("stdout = %q", te.stdout)
+		}
+	})
+	t.Run("off file", func(t *testing.T) {
+		te := newTestEnv(t)
+		te.writeConfig(t, denyWindow)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(te.app.ConfigPath), "off"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		te.app.Run(context.Background(), []string{"hook", "pre"})
+		if te.stdout.Len() != 0 {
+			t.Errorf("stdout = %q", te.stdout)
+		}
+	})
+}
+
+func TestHookPreRequireEnv(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, denyWindow+"\n[guard]\nrequire_env = \"MONBAN_GUARD\"\n")
+	te.app.Run(context.Background(), []string{"hook", "pre"})
+	if te.stdout.Len() != 0 {
+		t.Fatalf("guard not set: stdout = %q", te.stdout)
+	}
+	te.env["MONBAN_GUARD"] = "1"
+	te.app.Run(context.Background(), []string{"hook", "pre"})
+	if !strings.Contains(te.stdout.String(), `"deny"`) {
+		t.Errorf("guard set: stdout = %q", te.stdout)
+	}
+}
+
+func TestHookPreInvalidConfigFailsOpenQuietly(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, "[budget\n")
+	if code := te.app.Run(context.Background(), []string{"hook", "pre"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if te.stdout.Len() != 0 || te.stderr.Len() != 0 {
+		t.Errorf("stdout=%q stderr=%q", te.stdout, te.stderr)
+	}
+}
+
+func TestHookPreBudgetSleepThenAllow(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n")
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	te.fetcher.err = nil
+	te.fetcher.info = litellm.KeyInfo{Spend: 10, MaxBudget: fp(10)}
+	calls := 0
+	te.app.NewFetcher = func(string, string, time.Duration) spend.Fetcher {
+		return fetchFunc(func() (litellm.KeyInfo, error) {
+			calls++
+			if calls >= 3 {
+				return litellm.KeyInfo{Spend: 0, MaxBudget: fp(10)}, nil
+			}
+			return te.fetcher.info, nil
+		})
+	}
+	te.app.Run(context.Background(), []string{"hook", "pre"})
+	if te.stdout.Len() != 0 {
+		t.Errorf("stdout = %q", te.stdout)
+	}
+	if len(te.slept) != 2 {
+		t.Errorf("slept = %v", te.slept)
+	}
+}
+
+type fetchFunc func() (litellm.KeyInfo, error)
+
+func (f fetchFunc) FetchKeyInfo(context.Context) (litellm.KeyInfo, error) { return f() }
+
+func TestHookPostWarnsOnce(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n")
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	te.fetcher.err = nil
+	te.fetcher.info = litellm.KeyInfo{Spend: 9, MaxBudget: fp(10)}
+
+	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PostToolUse"}`)
+	te.app.Run(context.Background(), []string{"hook", "post"})
+	var out struct {
+		HookSpecificOutput map[string]string `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(te.stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout is not JSON: %q", te.stdout)
+	}
+	if out.HookSpecificOutput["hookEventName"] != "PostToolUse" || !strings.Contains(out.HookSpecificOutput["additionalContext"], "締めに入ってください") {
+		t.Errorf("output = %v", out)
+	}
+
+	te.stdout.Reset()
+	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PostToolUse"}`)
+	te.app.Run(context.Background(), []string{"hook", "post"})
+	if te.stdout.Len() != 0 {
+		t.Errorf("second post should be silent: %q", te.stdout)
+	}
+}
+
+func TestStatusline(t *testing.T) {
+	te := newTestEnv(t)
+	te.app.Run(context.Background(), []string{"statusline"})
+	if te.stdout.String() != "\n" {
+		t.Errorf("no config: %q", te.stdout)
+	}
+
+	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n")
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	te.fetcher.err = nil
+	te.fetcher.info = litellm.KeyInfo{Spend: 3.2, MaxBudget: fp(10)}
+	te.stdout.Reset()
+	te.app.Run(context.Background(), []string{"statusline"})
+	if te.stdout.String() != "monban $3.20/$10.00 32%\n" {
+		t.Errorf("got %q", te.stdout)
+	}
+
+	te.env["MONBAN_OFF"] = "1"
+	te.stdout.Reset()
+	te.app.Run(context.Background(), []string{"statusline"})
+	if te.stdout.String() != "monban OFF\n" {
+		t.Errorf("got %q", te.stdout)
+	}
+}
+
+func TestInitTwiceAndUninstall(t *testing.T) {
+	te := newTestEnv(t)
+	settingsPath := filepath.Join(te.dir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"model":"opus"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"init", "--settings", settingsPath, "--statusline"}
+	if code := te.app.Run(context.Background(), args); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stderr)
+	}
+	first, _ := os.ReadFile(settingsPath)
+	if !strings.Contains(te.stdout.String(), "サンプル設定を作成しました") {
+		t.Errorf("should create sample config: %s", te.stdout)
+	}
+	if _, err := os.Stat(te.app.ConfigPath); err != nil {
+		t.Errorf("config not created: %v", err)
+	}
+
+	te.stdout.Reset()
+	if code := te.app.Run(context.Background(), args); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	second, _ := os.ReadFile(settingsPath)
+	if string(first) != string(second) {
+		t.Errorf("second init changed settings:\n%s\n---\n%s", first, second)
+	}
+	if !strings.Contains(te.stdout.String(), "変更不要") || !strings.Contains(te.stdout.String(), "既存のため") {
+		t.Errorf("stdout = %s", te.stdout)
+	}
+	exe := filepath.Join(te.dir, "bin", "monban")
+	if strings.Count(string(second), "hook pre") != 1 || !strings.Contains(string(second), filepath.ToSlash(exe)) && !strings.Contains(string(second), jsonEscape(exe)) {
+		t.Errorf("settings = %s", second)
+	}
+
+	if code := te.app.Run(context.Background(), []string{"init", "--settings", settingsPath, "--uninstall"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	after, _ := os.ReadFile(settingsPath)
+	if strings.Contains(string(after), "monban") {
+		t.Errorf("uninstall left monban: %s", after)
+	}
+}
+
+func jsonEscape(s string) string {
+	b, _ := json.Marshal(s)
+	return strings.Trim(string(b), `"`)
+}
+
+func TestInitProjectDefaultPath(t *testing.T) {
+	te := newTestEnv(t)
+	if code := te.app.Run(context.Background(), []string{"init", "--project"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(te.dir, "proj", ".claude", "settings.json")); err != nil {
+		t.Error(err)
+	}
+	if code := te.app.Run(context.Background(), []string{"init"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(te.dir, "home", ".claude", "settings.json")); err != nil {
+		t.Error(err)
+	}
+	if code := te.app.Run(context.Background(), []string{"init", "--project", "--settings", "x"}); code != 2 {
+		t.Errorf("conflicting flags exit = %d", code)
+	}
+}
+
+func TestCheck(t *testing.T) {
+	te := newTestEnv(t)
+	if code := te.app.Run(context.Background(), []string{"check"}); code == 0 {
+		t.Error("missing config should be non-zero")
+	}
+
+	te.writeConfig(t, "[budget]\non_hard = \"nope\"\n")
+	te.stdout.Reset()
+	if code := te.app.Run(context.Background(), []string{"check"}); code == 0 {
+		t.Errorf("invalid config should be non-zero: %s", te.stdout)
+	}
+
+	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n"+denyWindow)
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	te.fetcher.err = nil
+	te.fetcher.info = litellm.KeyInfo{Spend: 3, MaxBudget: fp(10)}
+	te.stdout.Reset()
+	if code := te.app.Run(context.Background(), []string{"check"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stdout)
+	}
+	for _, want := range []string{"spend=$3.00", "max_budget=$10.00", "禁止時間帯内", "予算内"} {
+		if !strings.Contains(te.stdout.String(), want) {
+			t.Errorf("check output missing %q:\n%s", want, te.stdout)
+		}
+	}
+	if strings.Contains(te.stdout.String(), "sk-test") {
+		t.Error("check must not print the API key")
+	}
+}
+
+func TestVersionAndUnknown(t *testing.T) {
+	for _, arg := range []string{"version", "--version"} {
+		te := newTestEnv(t)
+		if code := te.app.Run(context.Background(), []string{arg}); code != 0 || te.stdout.String() != "monban test\n" {
+			t.Errorf("%s: code=%d out=%q", arg, code, te.stdout)
+		}
+	}
+	te := newTestEnv(t)
+	if code := te.app.Run(context.Background(), []string{"bogus"}); code != 2 {
+		t.Errorf("unknown command exit = %d", code)
+	}
+	if code := te.app.Run(context.Background(), []string{"hook", "middle"}); code != 2 {
+		t.Errorf("unknown hook exit = %d", code)
+	}
+}

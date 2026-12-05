@@ -1,0 +1,15 @@
+# ビルド成果物
+/monban
+/monban.exe
+/dist/
+*.exe
+
+# ローカルの状態・設定（リポジトリに入れない）
+state.json
+config.toml
+*.bak
+
+# エディタ等
+.DS_Store
+.idea/
+.vscode/
