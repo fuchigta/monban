@@ -294,8 +294,65 @@ func TestReasons(t *testing.T) {
 	if !strings.Contains(r, "boom") || !strings.Contains(r, "closed") {
 		t.Errorf("FetchFailedReason = %q", r)
 	}
-	r = SoftWarning(litellm.KeyInfo{Spend: 8.1}, Thresholds{Soft: 8, Hard: 10, HasSoft: true, HasHard: true})
+	r = SoftWarning(litellm.KeyInfo{Spend: 8.1}, Thresholds{Soft: 8, Hard: 10, HasSoft: true, HasHard: true}, time.Now())
 	for _, want := range []string{"$8.10", "$10.00", "締めに入ってください"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("SoftWarning %q missing %q", r, want)
+		}
+	}
+}
+
+func TestResetAt(t *testing.T) {
+	litellmReset := at(8, 9, 0)
+	windowEarly := &litellm.Window{NextReset: at(8, 0, 0)}
+	windowLate := &litellm.Window{NextReset: at(8, 10, 0)}
+	tests := []struct {
+		name string
+		info litellm.KeyInfo
+		want *time.Time
+	}{
+		{"none", litellm.KeyInfo{}, nil},
+		{"litellm only", litellm.KeyInfo{BudgetResetAt: &litellmReset}, &litellmReset},
+		{"window only", litellm.KeyInfo{Window: windowEarly}, &windowEarly.NextReset},
+		{"window earlier", litellm.KeyInfo{BudgetResetAt: &litellmReset, Window: windowEarly}, &windowEarly.NextReset},
+		{"litellm earlier", litellm.KeyInfo{BudgetResetAt: &litellmReset, Window: windowLate}, &litellmReset},
+	}
+	for _, tt := range tests {
+		got := ResetAt(tt.info)
+		if (got == nil) != (tt.want == nil) || (got != nil && !got.Equal(*tt.want)) {
+			t.Errorf("%s: ResetAt = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestBudgetWaitUsesWindowReset(t *testing.T) {
+	now := at(7, 23, 59)
+	info := litellm.KeyInfo{Window: &litellm.Window{NextReset: at(8, 0, 0)}}
+	// 00:00 + 30s まで 90s あるので、まずは 60s。
+	if got := BudgetWait(info, now, time.Minute, 30*time.Second); got != time.Minute {
+		t.Errorf("BudgetWait = %v, want 1m", got)
+	}
+	// 00:00 + 30s まで 40s。
+	if got := BudgetWait(info, now.Add(50*time.Second), time.Minute, 30*time.Second); got != 40*time.Second {
+		t.Errorf("BudgetWait = %v, want 40s", got)
+	}
+}
+
+func TestReasonsWithWindow(t *testing.T) {
+	now := at(7, 12, 0)
+	info := litellm.KeyInfo{
+		Spend:  10.5,
+		Window: &litellm.Window{Start: at(7, 0, 0), NextReset: at(8, 0, 0)},
+	}
+	th := Thresholds{Soft: 8, Hard: 10, HasSoft: true, HasHard: true}
+	r := BudgetDenyReason(info, th, now)
+	for _, want := range []string{"$10.50", "00:00 からの集計", "$10.00", "2026-12-08 00:00"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("BudgetDenyReason %q missing %q", r, want)
+		}
+	}
+	r = SoftWarning(info, th, now)
+	for _, want := range []string{"$10.50", "00:00 からの集計", "締めに入ってください"} {
 		if !strings.Contains(r, want) {
 			t.Errorf("SoftWarning %q missing %q", r, want)
 		}

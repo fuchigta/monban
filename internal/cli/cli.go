@@ -162,7 +162,7 @@ func (a *App) source(cfg *config.Config, timeout time.Duration) spend.Source {
 	if err != nil {
 		a.debugf("state path: %v", err)
 	}
-	return &spend.Cached{
+	cached := &spend.Cached{
 		Fetcher:  a.NewFetcher(cfg.LiteLLM.BaseURL, apiKey, timeout),
 		Store:    state.Store{Path: sp},
 		TTL:      cfg.Budget.CacheTTL(),
@@ -170,6 +170,10 @@ func (a *App) source(cfg *config.Config, timeout time.Duration) spend.Source {
 		Now:      a.Now,
 		Timeout:  timeout,
 	}
+	if cfg.Budget.HasWindow() {
+		return &spend.Windowed{Cached: cached, ResetMin: cfg.Budget.WindowResetMin}
+	}
+	return cached
 }
 
 // loadForHook はフック共通のガード条件を評価する。nil を返したら何もしない。
@@ -454,6 +458,9 @@ func (a *App) check(ctx context.Context) int {
 	}
 	fmt.Fprintf(out, "予算: base_url=%s on_hard=%s fail_mode=%s cache_ttl=%ds\n",
 		cfg.LiteLLM.BaseURL, cfg.Budget.OnHard, cfg.Budget.FailMode, cfg.Budget.CacheTTLSeconds)
+	if cfg.Budget.HasWindow() {
+		fmt.Fprintf(out, "  集計ウィンドウ: 毎日 %s（ローカル時刻）にリセット\n", cfg.Budget.WindowReset)
+	}
 	if a.Getenv(cfg.LiteLLM.APIKeyEnv) == "" {
 		fmt.Fprintf(out, "  環境変数 %s が空です\n", cfg.LiteLLM.APIKeyEnv)
 	} else {
@@ -477,7 +484,14 @@ func (a *App) check(ctx context.Context) int {
 	if info.BudgetResetAt != nil {
 		reset = info.BudgetResetAt.In(now.Location()).Format("2006-01-02 15:04 MST")
 	}
-	fmt.Fprintf(out, "  spend=%s max_budget=%s budget_reset_at=%s\n", guard.FormatUSD(info.Spend), maxBudget, reset)
+	if w := info.Window; w != nil {
+		fmt.Fprintf(out, "  %s=%s max_budget=%s budget_reset_at=%s\n", w.CounterName, guard.FormatUSD(w.Counter), maxBudget, reset)
+		fmt.Fprintf(out, "  ウィンドウ: %s 開始、次回リセット %s、ベースライン %s\n",
+			w.Start.In(now.Location()).Format("2006-01-02 15:04"), w.NextReset.In(now.Location()).Format("2006-01-02 15:04"), guard.FormatUSD(w.Baseline))
+		fmt.Fprintf(out, "  ウィンドウ内 spend=%s\n", guard.FormatUSD(info.Spend))
+	} else {
+		fmt.Fprintf(out, "  spend=%s max_budget=%s budget_reset_at=%s\n", guard.FormatUSD(info.Spend), maxBudget, reset)
+	}
 	th := guard.ComputeThresholds(cfg.Budget, info)
 	soft, hard := "なし", "なし"
 	if th.HasSoft {

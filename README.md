@@ -89,6 +89,7 @@ hard_ratio = 1.0
 on_hard = "sleep"        # sleep | deny
 fail_mode = "open"       # open | closed（LiteLLM に繋がらないとき）
 cache_ttl_seconds = 60
+# window_reset = "00:00"  # monban 側の日毎集計（後述）
 
 [[windows]]
 days = ["mon", "tue", "wed", "thu", "fri"]
@@ -107,7 +108,7 @@ on_window = "sleep"      # sleep | deny
 | `base_url` | （なし） | LiteLLM プロキシの URL。**空なら予算チェックをしない**（時間帯だけ使う場合） |
 | `api_key_env` | `LITELLM_API_KEY` | API キーを読む環境変数名。キー自体は設定ファイルに書きません |
 
-予算情報は `GET {base_url}/key/info`（`Authorization: Bearer <キー>`）から `spend` / `max_budget` / `budget_reset_at` を読みます（トップレベル・`info` オブジェクト内のどちらでも可）。
+予算情報は `GET {base_url}/key/info`（`Authorization: Bearer <キー>`）から `spend` / `max_budget` / `budget_reset_at` / `total_spend` を読みます（トップレベル・`info` オブジェクト内のどちらでも可）。`total_spend` は `window_reset` 設定時だけ使います。
 
 ### `[budget]`
 
@@ -120,10 +121,39 @@ on_window = "sleep"      # sleep | deny
 | `on_hard` | `sleep` | ハードリミット到達時。`sleep` = 予算リセットまで待って自動再開、`deny` = 理由付きで拒否 |
 | `fail_mode` | `open` | LiteLLM から取得できないとき。`open` = 許可、`closed` = 理由付きで拒否 |
 | `cache_ttl_seconds` | `60` | spend のキャッシュ有効期間（秒）。`0` でキャッシュしない |
+| `window_reset` | （なし） | monban 側の集計ウィンドウのリセット時刻 `HH:MM`（ローカル時刻、`00:00`〜`23:59`）。設定すると毎日この時刻から spend を数え直す（[後述](#monban-側の日毎集計window_reset)） |
 
 - `max_budget` が null / 0 で `hard_usd` も無ければ、予算によるゲートはありません（ソフトも同様）。
 - 判定は `spend >= 閾値` です。
 - キャッシュは `os.UserCacheDir()/monban/state.json` に保存されます。
+
+### monban 側の日毎集計（`window_reset`）
+
+LiteLLM のキーに予算（`max_budget` / `budget_duration`）を設定できない場合、`/key/info` の `spend` はリセットされない累計になります。
+このままだと `hard_usd` は「生涯上限」になり、日毎の上限として回りません。`budget_reset_at` も無いので、`sleep` モードが翌日に自動再開することもありません。
+
+`window_reset` を設定すると、monban 側で日毎に集計します。
+
+```toml
+[budget]
+soft_usd = 8.0
+hard_usd = 10.0
+window_reset = "00:00"   # 毎日このローカル時刻に集計をリセット
+on_hard = "sleep"        # 上限に達したら次の 00:00 まで待って自動再開
+```
+
+- ウィンドウ開始時点の累計（ベースライン）を `state.json` に記録し、**実効 spend = 現在の累計 − ベースライン** で判定します。ソフト/ハード閾値・statusline・`monban check`・警告文面はすべて実効 spend を使います。
+- 累計には `/key/info` の `total_spend` を使い、無ければ（古い LiteLLM など）`spend` を使います。`spend` がベースラインより小さくなった場合は LiteLLM 側でリセットされたとみなし、ベースラインを 0 に戻して実効 spend = `spend` とします。
+- リセット時刻を過ぎて最初に spend を見たとき、その時点の累計を新しいベースラインにします。初回（ベースライン未記録）は、その時点から数え始めます。
+- `on_hard = "sleep"` では、次の `window_reset` 時刻まで待って自動再開します（LiteLLM の `budget_reset_at` もあれば早い方まで）。待機中の再確認間隔やバイパスの効き方は通常の予算待機と同じです。
+- 閾値は `soft_usd` / `hard_usd` で指定するのが基本です。`max_budget` があるキーなら従来どおり `ratio × max_budget` も使えます（実効 spend と比較）。どちらも無ければ予算ゲートはありません（`monban check` に表示されます）。
+- `window_reset` を設定しなければ、挙動は従来と変わりません。
+
+注意:
+
+- ベースラインはローカルの `state.json` に持つため、**`state.json` を消すとそのウィンドウは消した時点から数え直し**になります（それまでの分は数えません）。
+- spend は LiteLLM のキー単位なので、**同じキーを他のマシンや他のツールで使った分も合算されます**。逆に、他のマシンの monban とはベースラインを共有しません（各マシンが自分の初回時点から数えます）。
+- ベースラインは `base_url` と API キーのハッシュごとに記録します（キー自体は保存しません）。キーを切り替えると、そのキーのウィンドウは初回扱いになります。
 
 ### `[[windows]]`（禁止時間帯、複数可）
 
@@ -161,7 +191,7 @@ Claude Code 起動後に環境変数は変えられないので、**実行中の
 
 ### 待機（sleep）とフック timeout
 
-- `sleep` モードの PreToolUse フックは、ツール呼び出しをブロックしたまま待ちます。禁止時間帯は 30 秒ごと、予算は 60 秒ごと（リセット時刻 + 30 秒が近ければそこまで）に起きて、バイパスと状態を再確認します。予算は待機中に毎回 LiteLLM から取り直すので、管理者が上限を引き上げた場合にも追随します。
+- `sleep` モードの PreToolUse フックは、ツール呼び出しをブロックしたまま待ちます。禁止時間帯は 30 秒ごと、予算は 60 秒ごと（リセット時刻 + 30 秒が近ければそこまで。リセット時刻は `budget_reset_at` と `window_reset` の早い方）に起きて、バイパスと状態を再確認します。予算は待機中に毎回 LiteLLM から取り直すので、管理者が上限を引き上げた場合にも追随します。
 - init は PreToolUse の timeout を 43200 秒（12 時間）に設定します。Claude Code はフックが timeout すると**ツールを実行してしまう**ため、monban は 11 時間 55 分待っても解除されなければ自分から deny します。週末全体のような 12 時間を超える禁止時間帯は、待機ではなく deny になる点に注意してください。
 - 待機中に Claude Code 側で中断（Esc 等）してフックが止められた場合は deny を返します。
 
@@ -181,7 +211,7 @@ PostToolUse で spend がソフト閾値以上になると、そのセッショ�
 
 ### statusline
 
-`monban $3.20/$10.00 32%` の形式で、分母はハード閾値です。ソフト到達で `⚠`、ハード到達で `⛔`、禁止時間帯内なら `⏸ until 18:00` が付きます。バイパス中は `monban OFF`、`require_env` が不成立のセッションでは `monban idle`、取得失敗時は `monban $?`、設定ファイルが無ければ空行です。HTTP タイムアウトは 2 秒で、キャッシュを使います。
+`monban $3.20/$10.00 32%` の形式で、分母はハード閾値です（`window_reset` 設定時の分子はウィンドウ内の実効 spend）。ソフト到達で `⚠`、ハード到達で `⛔`、禁止時間帯内なら `⏸ until 18:00` が付きます。バイパス中は `monban OFF`、`require_env` が不成立のセッションでは `monban idle`、取得失敗時は `monban $?`、設定ファイルが無ければ空行です。HTTP タイムアウトは 2 秒で、キャッシュを使います。
 
 ### Windows
 

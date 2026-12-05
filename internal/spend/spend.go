@@ -40,12 +40,19 @@ func CacheKeyFor(baseURL, apiKey string) string {
 
 // Get はキャッシュが有効ならそれを返し、そうでなければ取得してキャッシュする。
 func (c *Cached) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error) {
+	info, _, err := c.get(ctx, fresh, time.Time{})
+	return info, err
+}
+
+// get は Get の本体。notBefore より前に取得したキャッシュは使わない。
+// 返す時刻は値を取得した時刻（キャッシュならキャッシュの取得時刻）。
+func (c *Cached) get(ctx context.Context, fresh bool, notBefore time.Time) (litellm.KeyInfo, time.Time, error) {
 	now := c.Now()
 	if !fresh && c.TTL > 0 {
-		if b := c.Store.Load().Budget; b != nil && b.Key == c.CacheKey {
+		if b := c.Store.Load().Budget; b != nil && b.Key == c.CacheKey && !b.FetchedAt.Before(notBefore) {
 			age := now.Sub(b.FetchedAt)
 			if age >= 0 && age < c.TTL {
-				return b.KeyInfo, nil
+				return b.KeyInfo, b.FetchedAt, nil
 			}
 		}
 	}
@@ -56,11 +63,11 @@ func (c *Cached) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error) {
 	}
 	info, err := c.Fetcher.FetchKeyInfo(ctx)
 	if err != nil {
-		return litellm.KeyInfo{}, err
+		return litellm.KeyInfo{}, time.Time{}, err
 	}
 	// キャッシュ書き込み失敗は判定に影響させない。
 	_ = c.Store.Update(func(s *state.State) {
 		s.Budget = &state.BudgetCache{Key: c.CacheKey, FetchedAt: now, KeyInfo: info}
 	})
-	return info, nil
+	return info, now, nil
 }

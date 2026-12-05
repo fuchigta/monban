@@ -46,7 +46,15 @@ type Budget struct {
 	OnHard          string   `toml:"on_hard"`
 	FailMode        string   `toml:"fail_mode"`
 	CacheTTLSeconds int      `toml:"cache_ttl_seconds"`
+	// WindowReset は monban 側の集計ウィンドウのリセット時刻 "HH:MM"（ローカル時刻）。空なら使わない。
+	WindowReset string `toml:"window_reset"`
+
+	// WindowResetMin は Load 時に WindowReset から計算される 0 時からの分（0..1439）。
+	WindowResetMin int `toml:"-"`
 }
+
+// HasWindow は monban 側の集計ウィンドウ（window_reset）を使う設定か。
+func (b Budget) HasWindow() bool { return b.WindowReset != "" }
 
 // CacheTTL は spend キャッシュの有効期間。
 func (b Budget) CacheTTL() time.Duration {
@@ -175,6 +183,13 @@ func (c *Config) validate() error {
 	if b.CacheTTLSeconds < 0 {
 		errs = append(errs, fmt.Errorf("budget.cache_ttl_seconds must be >= 0: %d", b.CacheTTLSeconds))
 	}
+	if b.WindowReset != "" {
+		m, err := ParseClock(b.WindowReset, false)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("budget.window_reset: %w", err))
+		}
+		b.WindowResetMin = m
+	}
 
 	for i := range c.Windows {
 		if err := c.Windows[i].prepare(); err != nil {
@@ -256,6 +271,9 @@ hard_ratio = 1.0
 on_hard = "sleep"        # sleep | deny
 fail_mode = "open"       # open | closed（LiteLLM に繋がらないとき）
 cache_ttl_seconds = 60
+# window_reset = "00:00"  # monban 側の日毎集計。毎日この時刻（ローカル時刻）にリセット
+#                         # LiteLLM のキーに max_budget / budget_duration を設定できないときに
+#                         # soft_usd / hard_usd と組み合わせて使う
 
 # 禁止時間帯（ローカル時刻）。複数書ける。days は開始時刻側の曜日。
 # [[windows]]

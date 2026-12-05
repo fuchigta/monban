@@ -12,6 +12,7 @@ import (
 
 	"github.com/fuchigta/monban/internal/config"
 	"github.com/fuchigta/monban/internal/litellm"
+	"github.com/fuchigta/monban/internal/spend"
 	"github.com/fuchigta/monban/internal/state"
 )
 
@@ -416,5 +417,177 @@ func TestReadInput(t *testing.T) {
 	}
 	if _, err := ReadInput(strings.NewReader("garbage")); err == nil {
 		t.Error("garbage should error")
+	}
+}
+
+// fakeFetcher は LiteLLM の代わり。total_spend を返す。
+type fakeFetcher struct {
+	total float64
+	calls int
+}
+
+func (f *fakeFetcher) FetchKeyInfo(context.Context) (litellm.KeyInfo, error) {
+	f.calls++
+	total := f.total
+	return litellm.KeyInfo{Spend: total, TotalSpend: &total}, nil
+}
+
+const windowConfigDeny = `
+[litellm]
+base_url = "https://litellm.example.com"
+[budget]
+hard_usd = 10.0
+on_hard = "deny"
+window_reset = "00:00"
+`
+
+func TestPreWindowResetDenyThenAllowAfterReset(t *testing.T) {
+	cfg := mustConfig(t, windowConfigDeny)
+	clk := &fakeClock{now: monday10}
+	f := &fakeFetcher{total: 100}
+	src := &spend.Windowed{
+		Cached: &spend.Cached{
+			Fetcher:  f,
+			Store:    state.Store{Path: filepath.Join(t.TempDir(), "state.json")},
+			TTL:      time.Minute,
+			CacheKey: "k",
+			Now:      clk.Now,
+		},
+		ResetMin: cfg.Budget.WindowResetMin,
+	}
+	p := newPre(cfg, clk, nil)
+	p.Source = src
+
+	// 10:00 初回: 累計 $100 がベースラインになり、ウィンドウ内は $0。
+	if d := p.Run(context.Background()); !d.Allow {
+		t.Fatalf("first call should allow: %+v", d)
+	}
+
+	// 18:00 累計 $109.99: ウィンドウ内 $9.99 なので許可。
+	clk.now = time.Date(2026, 12, 7, 18, 0, 0, 0, time.UTC)
+	f.total = 109.99
+	if d := p.Run(context.Background()); !d.Allow {
+		t.Fatalf("$9.99 in window should allow: %+v", d)
+	}
+
+	// 20:00 累計 $111: ウィンドウ内 $11 >= $10 なので deny。累計は生涯上限として扱わない。
+	clk.now = time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	f.total = 111
+	d := p.Run(context.Background())
+	if d.Allow {
+		t.Fatal("$11 in window should deny")
+	}
+	for _, want := range []string{"$11.00", "$10.00", "2026-12-08 00:00"} {
+		if !strings.Contains(d.Reason, want) {
+			t.Errorf("reason %q missing %q", d.Reason, want)
+		}
+	}
+
+	// 翌 00:01: リセット時刻を過ぎたので新しいウィンドウ（累計は $111 のまま）で許可。
+	clk.now = time.Date(2026, 12, 8, 0, 1, 0, 0, time.UTC)
+	if d := p.Run(context.Background()); !d.Allow {
+		t.Fatalf("after window reset should allow: %+v", d)
+	}
+	if len(clk.slept) != 0 {
+		t.Errorf("deny mode should not sleep: %v", clk.slept)
+	}
+}
+
+func TestPreWindowResetSleepUntilReset(t *testing.T) {
+	cfg := mustConfig(t, `
+[litellm]
+base_url = "https://litellm.example.com"
+[budget]
+hard_usd = 10.0
+window_reset = "00:00"
+`)
+	clk := &fakeClock{now: time.Date(2026, 12, 7, 23, 58, 0, 0, time.UTC)}
+	store := state.Store{Path: filepath.Join(t.TempDir(), "state.json")}
+	_ = store.Update(func(s *state.State) {
+		s.Windows = map[string]*state.Window{
+			"k": {Start: time.Date(2026, 12, 7, 0, 0, 5, 0, time.UTC), Baseline: 100, Counter: "total_spend"},
+		}
+	})
+	f := &fakeFetcher{total: 112} // ウィンドウ内 $12。LiteLLM 側の budget_reset_at は無い。
+	p := newPre(cfg, clk, nil)
+	p.Source = &spend.Windowed{
+		Cached:   &spend.Cached{Fetcher: f, Store: store, TTL: time.Minute, CacheKey: "k", Now: clk.Now},
+		ResetMin: cfg.Budget.WindowResetMin,
+	}
+	d := p.Run(context.Background())
+	if !d.Allow {
+		t.Fatalf("should resume after window reset: %+v", d)
+	}
+	// 23:58 → 60s → 23:59 → 60s → 00:00 の再取得でリセット時刻を過ぎたので新しいウィンドウ。
+	want := []time.Duration{60 * time.Second, 60 * time.Second}
+	if len(clk.slept) != len(want) || clk.slept[0] != want[0] || clk.slept[1] != want[1] {
+		t.Errorf("slept = %v, want %v", clk.slept, want)
+	}
+	ws := store.Load().Windows["k"]
+	if ws == nil || ws.Baseline != 112 || !ws.Start.Equal(time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("window after reset = %+v", ws)
+	}
+}
+
+func TestPreWindowResetBypassWhileSleeping(t *testing.T) {
+	cfg := mustConfig(t, `
+[litellm]
+base_url = "https://litellm.example.com"
+[budget]
+hard_usd = 10.0
+window_reset = "00:00"
+`)
+	clk := &fakeClock{now: monday10}
+	store := state.Store{Path: filepath.Join(t.TempDir(), "state.json")}
+	_ = store.Update(func(s *state.State) {
+		s.Windows = map[string]*state.Window{"k": {Start: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC), Baseline: 0, Counter: "total_spend"}}
+	})
+	bypass := false
+	clk.onWake = func() {
+		if len(clk.slept) == 2 {
+			bypass = true
+		}
+	}
+	p := newPre(cfg, clk, nil)
+	p.Source = &spend.Windowed{
+		Cached:   &spend.Cached{Fetcher: &fakeFetcher{total: 50}, Store: store, TTL: time.Minute, CacheKey: "k", Now: clk.Now},
+		ResetMin: cfg.Budget.WindowResetMin,
+	}
+	p.Bypassed = func() bool { return bypass }
+	d := p.Run(context.Background())
+	if !d.Allow || len(clk.slept) != 2 || clk.slept[0] != 60*time.Second {
+		t.Fatalf("d=%+v slept=%v", d, clk.slept)
+	}
+}
+
+func TestPostWindowWarningUsesEffectiveSpend(t *testing.T) {
+	cfg := mustConfig(t, `
+[litellm]
+base_url = "https://litellm.example.com"
+[budget]
+soft_usd = 8.0
+hard_usd = 10.0
+window_reset = "00:00"
+`)
+	now := monday10
+	store := state.Store{Path: filepath.Join(t.TempDir(), "state.json")}
+	f := &fakeFetcher{total: 500}
+	p := &Post{
+		Config: cfg,
+		Source: &spend.Windowed{
+			Cached:   &spend.Cached{Fetcher: f, Store: store, CacheKey: "k", Now: func() time.Time { return now }},
+			ResetMin: cfg.Budget.WindowResetMin,
+		},
+		Store: store,
+		Now:   func() time.Time { return now },
+	}
+	ctx := context.Background()
+	if got := p.Run(ctx, "s1"); got != "" {
+		t.Fatalf("lifetime $500 must not count: %q", got)
+	}
+	f.total = 508.5
+	got := p.Run(ctx, "s1")
+	if !strings.Contains(got, "$8.50") || !strings.Contains(got, "からの集計") {
+		t.Errorf("warning = %q", got)
 	}
 }

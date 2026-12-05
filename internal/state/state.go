@@ -1,4 +1,4 @@
-// Package state は spend キャッシュとセッションごとの警告済みフラグを
+// Package state は spend キャッシュ・集計ウィンドウのベースライン・セッションごとの警告済みフラグを
 // os.UserCacheDir()/monban/state.json に保存する。
 package state
 
@@ -14,8 +14,20 @@ import (
 
 // State は state.json の内容。
 type State struct {
-	Budget *BudgetCache         `json:"budget,omitempty"`
-	Warned map[string]time.Time `json:"warned,omitempty"`
+	Budget *BudgetCache `json:"budget,omitempty"`
+	// Windows は集計ウィンドウの状態。キーは spend.CacheKeyFor（base_url + API キーのハッシュ）。
+	Windows map[string]*Window   `json:"windows,omitempty"`
+	Warned  map[string]time.Time `json:"warned,omitempty"`
+}
+
+// Window は monban 側の集計ウィンドウ（budget.window_reset）の状態。
+type Window struct {
+	// Start はウィンドウ開始日時。ベースラインはこの時点に取得した値。
+	Start time.Time `json:"start"`
+	// Baseline はウィンドウ開始時点のカウンタ値（USD）。
+	Baseline float64 `json:"baseline"`
+	// Counter はベースラインの出どころ（"total_spend" か "spend"）。
+	Counter string `json:"counter"`
 }
 
 // BudgetCache は /key/info の結果のキャッシュ。

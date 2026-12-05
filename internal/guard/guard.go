@@ -99,11 +99,21 @@ func (t Thresholds) OverSoft(spend float64) bool { return t.HasSoft && spend >= 
 // AllowOnFetchError は予算情報の取得に失敗したとき許可するか（fail_mode）。
 func AllowOnFetchError(b config.Budget) bool { return b.FailMode != config.FailClosed }
 
+// ResetAt は spend が次にリセットされる日時。LiteLLM の budget_reset_at と
+// monban の集計ウィンドウの次回リセットのうち早い方。どちらも無ければ nil。
+func ResetAt(info litellm.KeyInfo) *time.Time {
+	r := info.BudgetResetAt
+	if info.Window != nil && (r == nil || info.Window.NextReset.Before(*r)) {
+		r = &info.Window.NextReset
+	}
+	return r
+}
+
 // BudgetWait は sleep モードで次に予算を再確認するまでの待ち時間を返す。
-// 基本は interval ごとに再取得し、リセット時刻 + margin がそれより早ければそこまで待つ。
+// 基本は interval ごとに再取得し、リセット時刻（ResetAt）+ margin がそれより早ければそこまで待つ。
 func BudgetWait(info litellm.KeyInfo, now time.Time, interval, margin time.Duration) time.Duration {
-	if info.BudgetResetAt != nil {
-		untilReset := info.BudgetResetAt.Add(margin).Sub(now)
+	if r := ResetAt(info); r != nil {
+		untilReset := r.Add(margin).Sub(now)
 		if untilReset > 0 && untilReset < interval {
 			return untilReset
 		}
@@ -134,11 +144,11 @@ func WindowDenyReason(ws WindowStatus, now time.Time) string {
 // BudgetDenyReason は予算ハードリミットで deny するときの理由。
 func BudgetDenyReason(info litellm.KeyInfo, t Thresholds, now time.Time) string {
 	reset := "未設定"
-	if info.BudgetResetAt != nil {
-		reset = info.BudgetResetAt.In(now.Location()).Format("2006-01-02 15:04 MST")
+	if r := ResetAt(info); r != nil {
+		reset = r.In(now.Location()).Format("2006-01-02 15:04 MST")
 	}
-	return fmt.Sprintf("[monban] 予算のハードリミットに達しました（spend %s / 上限 %s、リセット予定 %s）。これ以上ツールを実行できません。作業を中断してください。",
-		FormatUSD(info.Spend), FormatUSD(t.Hard), reset)
+	return fmt.Sprintf("[monban] 予算のハードリミットに達しました（spend %s%s / 上限 %s、リセット予定 %s）。これ以上ツールを実行できません。作業を中断してください。",
+		FormatUSD(info.Spend), windowNote(info, now), FormatUSD(t.Hard), reset)
 }
 
 // FetchFailedReason は fail_mode = closed で deny するときの理由。
@@ -152,11 +162,19 @@ func TimeoutReason(what string, waited time.Duration) string {
 }
 
 // SoftWarning は予算ソフトリミット到達時に PostToolUse で注入する文面。
-func SoftWarning(info litellm.KeyInfo, t Thresholds) string {
+func SoftWarning(info litellm.KeyInfo, t Thresholds, now time.Time) string {
 	limit := "なし"
 	if t.HasHard {
 		limit = FormatUSD(t.Hard)
 	}
-	return fmt.Sprintf("[monban] 予算のソフトリミットに達しました（spend %s / 上限 %s、ソフト閾値 %s）。新しい作業は始めず、締めに入ってください。現在の作業を区切りのよいところでまとめ、変更内容と残作業を要約して終了してください。",
-		FormatUSD(info.Spend), limit, FormatUSD(t.Soft))
+	return fmt.Sprintf("[monban] 予算のソフトリミットに達しました（spend %s%s / 上限 %s、ソフト閾値 %s）。新しい作業は始めず、締めに入ってください。現在の作業を区切りのよいところでまとめ、変更内容と残作業を要約して終了してください。",
+		FormatUSD(info.Spend), windowNote(info, now), limit, FormatUSD(t.Soft))
+}
+
+// windowNote は集計ウィンドウがあれば「（01/02 00:00 からの集計）」のような注記を返す。
+func windowNote(info litellm.KeyInfo, now time.Time) string {
+	if info.Window == nil {
+		return ""
+	}
+	return "（" + FormatClock(info.Window.Start, now) + " からの集計）"
 }

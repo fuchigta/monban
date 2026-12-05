@@ -184,7 +184,7 @@ func (p *Post) Run(ctx context.Context, sessionID string) string {
 			}
 			s.Warned[sessionID] = now
 		})
-		return guard.SoftWarning(info, th)
+		return guard.SoftWarning(info, th, now)
 	case !over && warned:
 		_ = p.Store.Update(func(s *state.State) {
 			delete(s.Warned, sessionID)

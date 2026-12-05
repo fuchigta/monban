@@ -356,3 +356,83 @@ func TestVersionAndUnknown(t *testing.T) {
 		t.Errorf("unknown hook exit = %d", code)
 	}
 }
+
+const windowConfig = `
+[litellm]
+base_url = "https://litellm.example.com"
+[budget]
+soft_usd = 8.0
+hard_usd = 10.0
+on_hard = "deny"
+window_reset = "00:00"
+`
+
+func TestHookPreWindowResetDenyThenAllow(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, windowConfig)
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	te.fetcher.err = nil
+	te.fetcher.info = litellm.KeyInfo{Spend: 300, TotalSpend: fp(300)}
+
+	// 10:00 初回: 累計 $300 がベースライン。生涯の累計では止めない。
+	te.app.Run(context.Background(), []string{"hook", "pre"})
+	if te.stdout.Len() != 0 {
+		t.Fatalf("first call should allow: %q", te.stdout)
+	}
+
+	// 同じ日の 20:00 に累計 $312 → ウィンドウ内 $12 で deny。
+	te.app.Now = func() time.Time { return time.Date(2026, 12, 7, 20, 0, 0, 0, time.Local) }
+	te.fetcher.info = litellm.KeyInfo{Spend: 312, TotalSpend: fp(312)}
+	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Bash"}`)
+	te.app.Run(context.Background(), []string{"hook", "pre"})
+	var out struct {
+		HookSpecificOutput map[string]string `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(te.stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout is not JSON: %q", te.stdout)
+	}
+	if out.HookSpecificOutput["permissionDecision"] != "deny" || !strings.Contains(out.HookSpecificOutput["permissionDecisionReason"], "$12.00") {
+		t.Errorf("output = %v", out)
+	}
+
+	// 翌日 00:00 を過ぎたら新しいウィンドウで許可。
+	te.app.Now = func() time.Time { return time.Date(2026, 12, 8, 0, 0, 10, 0, time.Local) }
+	te.stdout.Reset()
+	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Bash"}`)
+	te.app.Run(context.Background(), []string{"hook", "pre"})
+	if te.stdout.Len() != 0 {
+		t.Errorf("after reset should allow: %q", te.stdout)
+	}
+}
+
+func TestCheckWindowReset(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, windowConfig)
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	te.fetcher.err = nil
+	te.fetcher.info = litellm.KeyInfo{Spend: 300, TotalSpend: fp(300)}
+	if code := te.app.Run(context.Background(), []string{"check"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stdout)
+	}
+	for _, want := range []string{"集計ウィンドウ: 毎日 00:00", "total_spend=$300.00", "ベースライン $300.00", "次回リセット 2026-12-08 00:00", "ウィンドウ内 spend=$0.00", "予算内"} {
+		if !strings.Contains(te.stdout.String(), want) {
+			t.Errorf("check output missing %q:\n%s", want, te.stdout)
+		}
+	}
+
+	// ratio だけで max_budget も無い: 予算ゲートなし。
+	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n[budget]\nwindow_reset = \"00:00\"\n")
+	te.stdout.Reset()
+	if code := te.app.Run(context.Background(), []string{"check"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stdout)
+	}
+	if !strings.Contains(te.stdout.String(), "予算ゲートはありません") {
+		t.Errorf("should report no gate:\n%s", te.stdout)
+	}
+
+	te.writeConfig(t, "[budget]\nwindow_reset = \"24:00\"\n")
+	te.stdout.Reset()
+	if code := te.app.Run(context.Background(), []string{"check"}); code == 0 || !strings.Contains(te.stdout.String(), "window_reset") {
+		t.Errorf("24:00 should be rejected: code=%d\n%s", code, te.stdout)
+	}
+}

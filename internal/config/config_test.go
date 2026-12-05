@@ -123,6 +123,10 @@ func TestParseErrors(t *testing.T) {
 		{"bad end", "[[windows]]\nstart = \"09:00\"\nend = \"25:00\"", "windows[0]: end"},
 		{"same start end", "[[windows]]\nstart = \"09:00\"\nend = \"09:00\"", "must differ"},
 		{"bad on_window", "[[windows]]\nstart = \"09:00\"\nend = \"18:00\"\non_window = \"wait\"", "on_window"},
+		{"window_reset 24:00", "[budget]\nwindow_reset = \"24:00\"", "budget.window_reset"},
+		{"window_reset out of range", "[budget]\nwindow_reset = \"23:60\"", "budget.window_reset"},
+		{"window_reset no zero pad", "[budget]\nwindow_reset = \"7:00\"", "budget.window_reset"},
+		{"window_reset garbage", "[budget]\nwindow_reset = \"midnight\"", "budget.window_reset"},
 		{"syntax", "[budget\n", "toml"},
 	}
 	for _, tt := range tests {
@@ -206,5 +210,33 @@ func TestParseWholeDayWindow(t *testing.T) {
 	w := cfg.Windows[0]
 	if w.StartMin != 0 || w.EndMin != 1440 || w.Overnight() {
 		t.Errorf("whole day window = %d-%d overnight=%v", w.StartMin, w.EndMin, w.Overnight())
+	}
+}
+
+func TestParseWindowReset(t *testing.T) {
+	tests := []struct {
+		in   string
+		want int
+	}{
+		{"00:00", 0},
+		{"05:30", 330},
+		{"23:59", 1439},
+	}
+	for _, tt := range tests {
+		cfg, err := Parse("[budget]\nhard_usd = 10.0\nwindow_reset = \"" + tt.in + "\"")
+		if err != nil {
+			t.Fatalf("%s: %v", tt.in, err)
+		}
+		if !cfg.Budget.HasWindow() || cfg.Budget.WindowResetMin != tt.want {
+			t.Errorf("%s: HasWindow=%v WindowResetMin=%d, want %d", tt.in, cfg.Budget.HasWindow(), cfg.Budget.WindowResetMin, tt.want)
+		}
+	}
+
+	cfg, err := Parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Budget.HasWindow() {
+		t.Error("window_reset should be off by default")
 	}
 }

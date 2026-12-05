@@ -19,6 +19,26 @@ type KeyInfo struct {
 	MaxBudget *float64 `json:"max_budget,omitempty"`
 	// BudgetResetAt は nil ならリセット予定なし（または不明）。
 	BudgetResetAt *time.Time `json:"budget_reset_at,omitempty"`
+	// TotalSpend はリセットされない累計 spend。nil なら応答に無かった（古い LiteLLM など）。
+	TotalSpend *float64 `json:"total_spend,omitempty"`
+
+	// Window は monban 側の集計ウィンドウ（budget.window_reset 設定時のみ）。
+	// LiteLLM の応答ではなく spend.Windowed が埋める。このとき Spend はウィンドウ内の実効 spend。
+	Window *Window `json:"-"`
+}
+
+// Window は monban 側の集計ウィンドウの状態。
+type Window struct {
+	// Start はウィンドウ開始（ベースラインを記録した）日時。
+	Start time.Time
+	// NextReset は次にウィンドウをリセットする日時。
+	NextReset time.Time
+	// Counter は実効 spend の計算に使った LiteLLM の値（total_spend、無ければ spend）。
+	Counter float64
+	// CounterName は Counter の出どころ（"total_spend" か "spend"）。
+	CounterName string
+	// Baseline はウィンドウ開始時点の Counter。
+	Baseline float64
 }
 
 // Client は LiteLLM の HTTP クライアント。
@@ -32,6 +52,7 @@ type keyFields struct {
 	Spend         *float64 `json:"spend"`
 	MaxBudget     *float64 `json:"max_budget"`
 	BudgetResetAt *string  `json:"budget_reset_at"`
+	TotalSpend    *float64 `json:"total_spend"`
 }
 
 type keyInfoResponse struct {
@@ -91,11 +112,18 @@ func ParseKeyInfo(body []byte) (KeyInfo, error) {
 		if r.Info.BudgetResetAt != nil {
 			f.BudgetResetAt = r.Info.BudgetResetAt
 		}
+		if r.Info.TotalSpend != nil {
+			f.TotalSpend = r.Info.TotalSpend
+		}
 	}
 	if f.Spend == nil {
 		return KeyInfo{}, errors.New("parse /key/info: spend not found in response")
 	}
 	ki := KeyInfo{Spend: *f.Spend}
+	if f.TotalSpend != nil {
+		ts := *f.TotalSpend
+		ki.TotalSpend = &ts
+	}
 	if f.MaxBudget != nil && *f.MaxBudget > 0 {
 		mb := *f.MaxBudget
 		ki.MaxBudget = &mb

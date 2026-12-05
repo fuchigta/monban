@@ -35,6 +35,32 @@ func TestParseKeyInfoNestedInfo(t *testing.T) {
 	}
 }
 
+func TestParseKeyInfoTotalSpend(t *testing.T) {
+	top, err := ParseKeyInfo([]byte(`{"spend": 2, "total_spend": 120.5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if top.TotalSpend == nil || *top.TotalSpend != 120.5 {
+		t.Errorf("top-level total_spend = %v", top.TotalSpend)
+	}
+
+	nested, err := ParseKeyInfo([]byte(`{"total_spend": 1, "info": {"spend": 2, "total_spend": 99.25}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nested.TotalSpend == nil || *nested.TotalSpend != 99.25 {
+		t.Errorf("info total_spend = %v", nested.TotalSpend)
+	}
+
+	missing, err := ParseKeyInfo([]byte(`{"info": {"spend": 2}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing.TotalSpend != nil {
+		t.Errorf("missing total_spend should be nil: %v", *missing.TotalSpend)
+	}
+}
+
 func TestParseKeyInfoNulls(t *testing.T) {
 	ki, err := ParseKeyInfo([]byte(`{"info": {"spend": 0.0, "max_budget": null, "budget_reset_at": null}}`))
 	if err != nil {
