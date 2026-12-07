@@ -141,7 +141,7 @@ func (p *Pre) logf(format string, args ...any) {
 	}
 }
 
-// Post は PostToolUse フック。注入する additionalContext を返す（空なら何も出さない）。
+// Post は PostToolUse フック。注入する additionalContext を返す（空なら注入しない）。
 type Post struct {
 	Config *config.Config
 	Source spend.Source
@@ -208,10 +208,18 @@ type postOutput struct {
 	} `json:"hookSpecificOutput"`
 }
 
-// WriteDecision は pre フックの判定を stdout に書く。許可なら何も書かない。
+type preAllowOutput struct {
+	HookSpecificOutput struct {
+		HookEventName      string `json:"hookEventName"`
+		PermissionDecision string `json:"permissionDecision"`
+	} `json:"hookSpecificOutput"`
+}
+
+// WriteDecision は pre フックの判定を stdout に書く。
+// 許可でも allow の JSON を書く（stdout が空だと Claude Code が hook error 系の警告を出すため）。
 func WriteDecision(w io.Writer, d Decision) error {
 	if d.Allow {
-		return nil
+		return WritePreAllow(w)
 	}
 	var o preOutput
 	o.HookSpecificOutput.HookEventName = "PreToolUse"
@@ -220,10 +228,23 @@ func WriteDecision(w io.Writer, d Decision) error {
 	return writeJSON(w, o)
 }
 
-// WriteAdditionalContext は post フックの注入文を stdout に書く。空なら何も書かない。
+// WritePreAllow は pre フックの許可 JSON を書く。
+func WritePreAllow(w io.Writer) error {
+	var o preAllowOutput
+	o.HookSpecificOutput.HookEventName = "PreToolUse"
+	o.HookSpecificOutput.PermissionDecision = "allow"
+	return writeJSON(w, o)
+}
+
+// WritePostNoop は post フックの何もしない応答（{}）を書く。
+func WritePostNoop(w io.Writer) error {
+	return writeJSON(w, struct{}{})
+}
+
+// WriteAdditionalContext は post フックの注入文を stdout に書く。空なら no-op の {} を書く。
 func WriteAdditionalContext(w io.Writer, text string) error {
 	if text == "" {
-		return nil
+		return WritePostNoop(w)
 	}
 	var o postOutput
 	o.HookSpecificOutput.HookEventName = "PostToolUse"

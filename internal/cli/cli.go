@@ -207,6 +207,9 @@ func (a *App) hookPre(ctx context.Context) int {
 	}
 	cfg := a.loadForHook()
 	if cfg == nil {
+		if err := hook.WritePreAllow(a.Stdout); err != nil {
+			a.debugf("write: %v", err)
+		}
 		return 0
 	}
 	cfgPath, _ := a.configPath()
@@ -236,11 +239,13 @@ func (a *App) hookPost(ctx context.Context) int {
 	}
 	cfg := a.loadForHook()
 	if cfg == nil {
+		a.writePostNoop()
 		return 0
 	}
 	sp, err := a.statePath()
 	if err != nil {
 		a.debugf("state path: %v", err)
+		a.writePostNoop()
 		return 0
 	}
 	p := &hook.Post{
@@ -254,6 +259,12 @@ func (a *App) hookPost(ctx context.Context) int {
 		a.debugf("write: %v", err)
 	}
 	return 0
+}
+
+func (a *App) writePostNoop() {
+	if err := hook.WritePostNoop(a.Stdout); err != nil {
+		a.debugf("write: %v", err)
+	}
 }
 
 func (a *App) statusline(ctx context.Context) int {

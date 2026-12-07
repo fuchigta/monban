@@ -80,14 +80,70 @@ func (te *testEnv) writeConfig(t *testing.T, toml string) {
 
 func fp(v float64) *float64 { return &v }
 
+const (
+	preAllowJSON = `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}` + "\n"
+	postNoopJSON = "{}\n"
+)
+
+// assertStdoutJSON は stdout が非空かつ有効な JSON で、want と一致することを確かめる。
+func assertStdoutJSON(t *testing.T, stdout *bytes.Buffer, want string) {
+	t.Helper()
+	if stdout.Len() == 0 {
+		t.Fatalf("stdout is empty")
+	}
+	if !json.Valid(stdout.Bytes()) {
+		t.Fatalf("stdout is not valid JSON: %q", stdout)
+	}
+	if stdout.String() != want {
+		t.Errorf("stdout = %q, want %q", stdout, want)
+	}
+}
+
 func TestHookPreNoConfig(t *testing.T) {
 	te := newTestEnv(t)
 	if code := te.app.Run(context.Background(), []string{"hook", "pre"}); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	if te.stdout.Len() != 0 || te.stderr.Len() != 0 {
-		t.Errorf("stdout=%q stderr=%q", te.stdout, te.stderr)
+	assertStdoutJSON(t, te.stdout, preAllowJSON)
+	if te.stderr.Len() != 0 {
+		t.Errorf("stderr=%q", te.stderr)
 	}
+}
+
+func TestHookPostNoConfig(t *testing.T) {
+	te := newTestEnv(t)
+	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PostToolUse"}`)
+	if code := te.app.Run(context.Background(), []string{"hook", "post"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	assertStdoutJSON(t, te.stdout, postNoopJSON)
+	if te.stderr.Len() != 0 {
+		t.Errorf("stderr=%q", te.stderr)
+	}
+}
+
+func TestHookPreFailOpenAllowJSON(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n")
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	// fetcher はエラーを返す → 既定の fail_mode=open で許可。
+	if code := te.app.Run(context.Background(), []string{"hook", "pre"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	assertStdoutJSON(t, te.stdout, preAllowJSON)
+}
+
+func TestHookPostEmptyContextNoopJSON(t *testing.T) {
+	te := newTestEnv(t)
+	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n")
+	te.env["LITELLM_API_KEY"] = "sk-test"
+	te.fetcher.err = nil
+	te.fetcher.info = litellm.KeyInfo{Spend: 1, MaxBudget: fp(10)}
+	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PostToolUse"}`)
+	if code := te.app.Run(context.Background(), []string{"hook", "post"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	assertStdoutJSON(t, te.stdout, postNoopJSON)
 }
 
 const denyWindow = `
@@ -121,9 +177,7 @@ func TestHookPreBypass(t *testing.T) {
 		te.writeConfig(t, denyWindow)
 		te.env["MONBAN_OFF"] = "1"
 		te.app.Run(context.Background(), []string{"hook", "pre"})
-		if te.stdout.Len() != 0 {
-			t.Errorf("stdout = %q", te.stdout)
-		}
+		assertStdoutJSON(t, te.stdout, preAllowJSON)
 	})
 	t.Run("off file", func(t *testing.T) {
 		te := newTestEnv(t)
@@ -132,9 +186,7 @@ func TestHookPreBypass(t *testing.T) {
 			t.Fatal(err)
 		}
 		te.app.Run(context.Background(), []string{"hook", "pre"})
-		if te.stdout.Len() != 0 {
-			t.Errorf("stdout = %q", te.stdout)
-		}
+		assertStdoutJSON(t, te.stdout, preAllowJSON)
 	})
 }
 
@@ -142,9 +194,8 @@ func TestHookPreRequireEnv(t *testing.T) {
 	te := newTestEnv(t)
 	te.writeConfig(t, denyWindow+"\n[guard]\nrequire_env = \"MONBAN_GUARD\"\n")
 	te.app.Run(context.Background(), []string{"hook", "pre"})
-	if te.stdout.Len() != 0 {
-		t.Fatalf("guard not set: stdout = %q", te.stdout)
-	}
+	assertStdoutJSON(t, te.stdout, preAllowJSON)
+	te.stdout.Reset()
 	te.env["MONBAN_GUARD"] = "1"
 	te.app.Run(context.Background(), []string{"hook", "pre"})
 	if !strings.Contains(te.stdout.String(), `"deny"`) {
@@ -158,8 +209,9 @@ func TestHookPreInvalidConfigFailsOpenQuietly(t *testing.T) {
 	if code := te.app.Run(context.Background(), []string{"hook", "pre"}); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	if te.stdout.Len() != 0 || te.stderr.Len() != 0 {
-		t.Errorf("stdout=%q stderr=%q", te.stdout, te.stderr)
+	assertStdoutJSON(t, te.stdout, preAllowJSON)
+	if te.stderr.Len() != 0 {
+		t.Errorf("stderr=%q", te.stderr)
 	}
 }
 
@@ -180,9 +232,7 @@ func TestHookPreBudgetSleepThenAllow(t *testing.T) {
 		})
 	}
 	te.app.Run(context.Background(), []string{"hook", "pre"})
-	if te.stdout.Len() != 0 {
-		t.Errorf("stdout = %q", te.stdout)
-	}
+	assertStdoutJSON(t, te.stdout, preAllowJSON)
 	if len(te.slept) != 2 {
 		t.Errorf("slept = %v", te.slept)
 	}
@@ -214,9 +264,8 @@ func TestHookPostWarnsOnce(t *testing.T) {
 	te.stdout.Reset()
 	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PostToolUse"}`)
 	te.app.Run(context.Background(), []string{"hook", "post"})
-	if te.stdout.Len() != 0 {
-		t.Errorf("second post should be silent: %q", te.stdout)
-	}
+	// 2回目は警告を注入せず no-op の {} だけを返す。
+	assertStdoutJSON(t, te.stdout, postNoopJSON)
 }
 
 func TestStatusline(t *testing.T) {
@@ -376,9 +425,8 @@ func TestHookPreWindowResetDenyThenAllow(t *testing.T) {
 
 	// 10:00 初回: 累計 $300 がベースライン。生涯の累計では止めない。
 	te.app.Run(context.Background(), []string{"hook", "pre"})
-	if te.stdout.Len() != 0 {
-		t.Fatalf("first call should allow: %q", te.stdout)
-	}
+	assertStdoutJSON(t, te.stdout, preAllowJSON)
+	te.stdout.Reset()
 
 	// 同じ日の 20:00 に累計 $312 → ウィンドウ内 $12 で deny。
 	te.app.Now = func() time.Time { return time.Date(2026, 12, 7, 20, 0, 0, 0, time.Local) }
@@ -400,9 +448,7 @@ func TestHookPreWindowResetDenyThenAllow(t *testing.T) {
 	te.stdout.Reset()
 	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Bash"}`)
 	te.app.Run(context.Background(), []string{"hook", "pre"})
-	if te.stdout.Len() != 0 {
-		t.Errorf("after reset should allow: %q", te.stdout)
-	}
+	assertStdoutJSON(t, te.stdout, preAllowJSON)
 }
 
 func TestCheckWindowReset(t *testing.T) {

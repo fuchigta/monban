@@ -379,13 +379,17 @@ func TestWriteDecisionDenyFormat(t *testing.T) {
 	}
 }
 
-func TestWriteDecisionAllowWritesNothing(t *testing.T) {
+func TestWriteDecisionAllowFormat(t *testing.T) {
 	var buf bytes.Buffer
 	if err := WriteDecision(&buf, Allow()); err != nil {
 		t.Fatal(err)
 	}
-	if buf.Len() != 0 {
-		t.Errorf("allow should write nothing, got %q", buf.String())
+	if !json.Valid(buf.Bytes()) {
+		t.Fatalf("allow output is not valid JSON: %q", buf.String())
+	}
+	want := `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}` + "\n"
+	if buf.String() != want {
+		t.Errorf("got  %s\nwant %s", buf.String(), want)
 	}
 }
 
@@ -404,9 +408,11 @@ func TestWriteAdditionalContextFormat(t *testing.T) {
 	}
 
 	buf.Reset()
-	_ = WriteAdditionalContext(&buf, "")
-	if buf.Len() != 0 {
-		t.Errorf("empty context should write nothing, got %q", buf.String())
+	if err := WriteAdditionalContext(&buf, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(buf.Bytes()) || buf.String() != "{}\n" {
+		t.Errorf("empty context should write {}, got %q", buf.String())
 	}
 }
 
