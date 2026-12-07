@@ -349,8 +349,27 @@ func TestInitTwiceAndUninstall(t *testing.T) {
 		t.Errorf("stdout = %s", te.stdout)
 	}
 	exe := filepath.Join(te.dir, "bin", "monban")
-	if strings.Count(string(second), "hook pre") != 1 || !strings.Contains(string(second), filepath.ToSlash(exe)) && !strings.Contains(string(second), jsonEscape(exe)) {
-		t.Errorf("settings = %s", second)
+	var written struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string   `json:"command"`
+				Args    []string `json:"args"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(second, &written); err != nil {
+		t.Fatal(err)
+	}
+	for event, sub := range map[string]string{"PreToolUse": "pre", "PostToolUse": "post"} {
+		groups := written.Hooks[event]
+		if len(groups) != 1 || len(groups[0].Hooks) != 1 {
+			t.Fatalf("%s = %+v", event, groups)
+		}
+		h := groups[0].Hooks[0]
+		// exec form: ネイティブパスをそのまま command に、サブコマンドは args に。
+		if h.Command != exe || len(h.Args) != 2 || h.Args[0] != "hook" || h.Args[1] != sub {
+			t.Errorf("%s hook = %+v", event, h)
+		}
 	}
 
 	if code := te.app.Run(context.Background(), []string{"init", "--settings", settingsPath, "--uninstall"}); code != 0 {
@@ -360,11 +379,6 @@ func TestInitTwiceAndUninstall(t *testing.T) {
 	if strings.Contains(string(after), "monban") {
 		t.Errorf("uninstall left monban: %s", after)
 	}
-}
-
-func jsonEscape(s string) string {
-	b, _ := json.Marshal(s)
-	return strings.Trim(string(b), `"`)
 }
 
 func TestInitProjectDefaultPath(t *testing.T) {

@@ -15,8 +15,8 @@ import (
 
 // Options は Apply の動作指定。
 type Options struct {
-	// Bin は monban バイナリの（必要ならクォート済みの）パス。
-	Bin         string
+	// Exe は monban バイナリのネイティブな絶対パス（クォートも変換もしない）。
+	Exe         string
 	PreTimeout  int
 	PostTimeout int
 	Statusline  bool
@@ -31,10 +31,11 @@ type Result struct {
 	Warnings []string
 }
 
-// CommandPath は os.Executable() の結果をフックのコマンドとして使える形にする。
-// Windows では Claude Code がフックを bash（Git Bash）で実行するため、
-// バックスラッシュをスラッシュに変える。空白を含む場合はダブルクォートで囲む。
-func CommandPath(exe string) string {
+// commandPath は exe を shell form の statusLine コマンドとして使える形にする。
+// フックは exec form（シェルを介さない）なので使わない。statusLine は
+// シェル経由で実行されるため、Windows ではスラッシュ区切りにし、
+// 空白を含む場合はダブルクォートで囲む。
+func commandPath(exe string) string {
 	if runtime.GOOS == "windows" {
 		exe = filepath.ToSlash(exe)
 	}
@@ -49,8 +50,36 @@ func QuoteIfNeeded(p string) string {
 	return p
 }
 
-func isMonbanHookCommand(cmd, sub string) bool {
-	return strings.Contains(cmd, "monban") && strings.Contains(cmd, "hook "+sub)
+// isMonbanHook は entry が monban の hook sub のエントリかを判定する。
+// exec form（command がバイナリ、args が ["hook", sub]）と、
+// 旧来の shell form（command が "<path> hook <sub>"）の両方を認識する。
+func isMonbanHook(entry object, sub string) bool {
+	cmd := entry.getString("command")
+	if !strings.Contains(cmd, "monban") {
+		return false
+	}
+	if raw, ok := entry.get("args"); ok {
+		var args []string
+		return json.Unmarshal(raw, &args) == nil && len(args) == 2 && args[0] == "hook" && args[1] == sub
+	}
+	return strings.Contains(cmd, "hook "+sub)
+}
+
+// hookEntry は monban の exec form エントリを作る。base の他のキーは後ろに残す。
+func hookEntry(base object, exe, sub string, timeout int) json.RawMessage {
+	entry := object{}
+	entry.setValue("type", "command")
+	entry.setValue("command", exe)
+	entry.setValue("args", []string{"hook", sub})
+	entry.setValue("timeout", timeout)
+	for _, m := range base {
+		switch m.Key {
+		case "type", "command", "args", "timeout":
+		default:
+			entry = append(entry, m)
+		}
+	}
+	return entry.raw()
 }
 
 func isMonbanStatusCommand(cmd string) bool {
@@ -84,11 +113,11 @@ func Apply(orig []byte, opts Options) (Result, error) {
 		{"PostToolUse", "post", opts.PostTimeout},
 	}
 	for _, ev := range events {
-		cmd := opts.Bin + " hook " + ev.sub
+		exe := opts.Exe
 		if opts.Uninstall {
-			cmd = ""
+			exe = ""
 		}
-		if err := updateEvent(&hooks, ev.name, ev.sub, cmd, ev.timeout); err != nil {
+		if err := updateEvent(&hooks, ev.name, ev.sub, exe, ev.timeout); err != nil {
 			return res, fmt.Errorf("settings.json hooks.%s: %w", ev.name, err)
 		}
 	}
@@ -126,10 +155,11 @@ func compact(b []byte) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
-// updateEvent は hooks[event] の monban エントリを command に更新する。
-// command が空なら monban エントリを取り除く。
-// 既存の monban エントリが単独のグループにあればその場で更新し、重複は取り除く。
-func updateEvent(hooks *object, event, sub, command string, timeout int) error {
+// updateEvent は hooks[event] の monban エントリを exe の exec form に更新する。
+// exe が空なら monban エントリを取り除く。
+// 既存の monban エントリ（旧 shell form を含む）が単独のグループにあれば
+// その場で更新し、重複は取り除く。
+func updateEvent(hooks *object, event, sub, exe string, timeout int) error {
 	var groups []json.RawMessage
 	if raw, ok := hooks.get(event); ok && string(bytes.TrimSpace(raw)) != "null" {
 		var err error
@@ -161,7 +191,7 @@ func updateEvent(hooks *object, event, sub, command string, timeout int) error {
 		monbanCount := 0
 		for _, eraw := range entries {
 			entry, err := parseObject(eraw)
-			if err != nil || !isMonbanHookCommand(entry.getString("command"), sub) {
+			if err != nil || !isMonbanHook(entry, sub) {
 				keep = append(keep, eraw)
 				continue
 			}
@@ -171,14 +201,11 @@ func updateEvent(hooks *object, event, sub, command string, timeout int) error {
 			out = append(out, graw)
 			continue
 		}
-		if command != "" && !found && len(keep) == 0 && monbanCount == 1 {
+		if exe != "" && !found && len(keep) == 0 && monbanCount == 1 {
 			// 単独の monban エントリ: その場で更新して位置を保つ。
 			entry, _ := parseObject(entries[0])
-			entry.setValue("type", "command")
-			entry.setValue("command", command)
-			entry.setValue("timeout", timeout)
 			group.setValue("matcher", "*")
-			group.set("hooks", arrayRaw([]json.RawMessage{entry.raw()}))
+			group.set("hooks", arrayRaw([]json.RawMessage{hookEntry(entry, exe, sub, timeout)}))
 			out = append(out, group.raw())
 			found = true
 			continue
@@ -190,14 +217,10 @@ func updateEvent(hooks *object, event, sub, command string, timeout int) error {
 		out = append(out, group.raw())
 	}
 
-	if command != "" && !found {
-		entry := object{}
-		entry.setValue("type", "command")
-		entry.setValue("command", command)
-		entry.setValue("timeout", timeout)
+	if exe != "" && !found {
 		group := object{}
 		group.setValue("matcher", "*")
-		group.set("hooks", arrayRaw([]json.RawMessage{entry.raw()}))
+		group.set("hooks", arrayRaw([]json.RawMessage{hookEntry(nil, exe, sub, timeout)}))
 		out = append(out, group.raw())
 	}
 
@@ -240,7 +263,7 @@ func updateStatusLine(root *object, opts Options, res *Result) error {
 		sl = current // padding など他のキーは保持
 	}
 	sl.setValue("type", "command")
-	sl.setValue("command", opts.Bin+" statusline")
+	sl.setValue("command", commandPath(opts.Exe)+" statusline")
 	root.set("statusLine", sl.raw())
 	return nil
 }

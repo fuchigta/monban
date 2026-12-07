@@ -53,12 +53,16 @@ monban check
 | `--force` | `--statusline` で既存の別の statusLine を上書きする |
 | `--uninstall` | monban のフックと（monban を指していれば）statusLine を取り除く |
 
-init は冪等です。何度実行してもエントリは重複せず、バイナリの場所が変わっていれば更新されます。settings.json の他のキーはそのまま保持し、変更がある場合だけ書き込み前に `settings.json.bak` へバックアップします。
+init は冪等です。何度実行してもエントリは重複せず、バイナリの場所が変わっていれば更新されます。v0.1.x までの init が書いた shell form のエントリ（`"<path> hook pre"` という 1 本の文字列）も monban のフックとして認識し、再実行で下記の exec form に置き換えます。`--uninstall` はどちらの形式も取り除きます。settings.json の他のキーはそのまま保持し、変更がある場合だけ書き込み前に `settings.json.bak` へバックアップします。
 
-組み込まれるフック:
+組み込まれるフック（matcher `*`）。シェルを介さずバイナリを直接起動する exec form（`args` 付き）で書き込みます:
 
-- `PreToolUse`（matcher `*`、timeout 43200 秒）: `<monban の絶対パス> hook pre`
-- `PostToolUse`（matcher `*`、timeout 60 秒）: `<monban の絶対パス> hook post`
+```json
+{"type": "command", "command": "<monban の絶対パス>", "args": ["hook", "pre"], "timeout": 43200}
+{"type": "command", "command": "<monban の絶対パス>", "args": ["hook", "post"], "timeout": 60}
+```
+
+上が `PreToolUse`、下が `PostToolUse` です。`command` は OS ネイティブの絶対パスそのままで、クォートや区切り文字の変換はしません。
 
 ## サブコマンド
 
@@ -217,7 +221,9 @@ PostToolUse で spend がソフト閾値以上になると、そのセッショ�
 
 ### Windows
 
-Claude Code は Windows でもフックを bash（Git Bash）で実行するため、init はバイナリパスの `\` を `/` に変換して書き込みます（`C:/Users/.../monban.exe hook pre`）。
+フックは exec form なので、Git Bash の有無に関係なく `monban.exe` が直接起動されます。`command` には `C:\Users\...\monban.exe` のようなネイティブパスがそのまま入り、パスに空白があっても問題ありません。
+
+statusLine だけはシェル経由（Git Bash、無ければ PowerShell）で実行される文字列なので、init はパスの `\` を `/` に変換し、空白を含む場合はダブルクォートで囲んで書き込みます。Git Bash が無い環境で、パスに空白を含むと、フックの shell form と同じく PowerShell がクォート文字列をコマンドとして実行せず、statusline が表示されない可能性があります（未検証）。その場合は空白を含まない場所にバイナリを置いてください。
 
 ## ライセンス
 

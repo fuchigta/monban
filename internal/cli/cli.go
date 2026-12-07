@@ -369,7 +369,7 @@ func (a *App) init(args []string) int {
 	}
 
 	res, err := settings.InstallFile(path, settings.Options{
-		Bin:         settings.CommandPath(exe),
+		Exe:         exe,
 		PreTimeout:  hook.PreHookTimeout,
 		PostTimeout: hook.PostHookTimeout,
 		Statusline:  *statusline,
