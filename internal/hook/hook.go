@@ -214,18 +214,17 @@ type postNoopOutput struct {
 	} `json:"hookSpecificOutput"`
 }
 
-type preAllowOutput struct {
+type preNoDecisionOutput struct {
 	HookSpecificOutput struct {
-		HookEventName      string `json:"hookEventName"`
-		PermissionDecision string `json:"permissionDecision"`
+		HookEventName string `json:"hookEventName"`
 	} `json:"hookSpecificOutput"`
 }
 
 // WriteDecision は pre フックの判定を stdout に書く。
-// 許可でも allow の JSON を書く（stdout が空だと Claude Code が hook error 系の警告を出すため）。
+// 許可（monban としては止めない）は permissionDecision を含まない WritePreNoDecision の応答にする。
 func WriteDecision(w io.Writer, d Decision) error {
 	if d.Allow {
-		return WritePreAllow(w)
+		return WritePreNoDecision(w)
 	}
 	var o preOutput
 	o.HookSpecificOutput.HookEventName = "PreToolUse"
@@ -234,11 +233,13 @@ func WriteDecision(w io.Writer, d Decision) error {
 	return writeJSON(w, o)
 }
 
-// WritePreAllow は pre フックの許可 JSON を書く。
-func WritePreAllow(w io.Writer) error {
-	var o preAllowOutput
+// WritePreNoDecision は pre フックの「判定なし」の応答を書く。
+// permissionDecision は任意のフィールドで、"allow" を返すと権限プロンプトを飛ばして自動承認してしまう。
+// monban は止めるだけの門番なので、止めないときは {"hookSpecificOutput":{"hookEventName":"PreToolUse"}} を返し、
+// 通常の権限フロー（allow/deny/ask ルールやユーザーへの確認）に委ねる。
+func WritePreNoDecision(w io.Writer) error {
+	var o preNoDecisionOutput
 	o.HookSpecificOutput.HookEventName = "PreToolUse"
-	o.HookSpecificOutput.PermissionDecision = "allow"
 	return writeJSON(w, o)
 }
 

@@ -156,6 +156,11 @@ func FetchFailedReason(err error) string {
 	return fmt.Sprintf("[monban] LiteLLM から予算情報を取得できないため、fail_mode = closed によりツール実行を拒否しました: %v", err)
 }
 
+// InternalErrorReason は判定中の内部エラー（panic）で fail_mode = closed により deny するときの理由。
+func InternalErrorReason(v any) string {
+	return fmt.Sprintf("[monban] 内部エラーのため、fail_mode = closed によりツール実行を拒否しました: %v", v)
+}
+
 // TimeoutReason は sleep が上限時間に達して deny するときの理由。
 func TimeoutReason(what string, waited time.Duration) string {
 	return fmt.Sprintf("[monban] %s の解除を %s 待ちましたが解除されないため、ツール実行を拒否しました。", what, waited.Round(time.Minute))

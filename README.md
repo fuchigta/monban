@@ -64,7 +64,7 @@ init は冪等です。何度実行してもエントリは重複せず、バイ
 
 | コマンド | 内容 |
 |---|---|
-| `monban hook pre` | PreToolUse フック。許可なら `permissionDecision: "allow"` の JSON を出して exit 0。禁止時間帯・ハードリミットでは設定に応じて待機（自動再開）か deny |
+| `monban hook pre` | PreToolUse フック。止めないときは判定なしの `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}` を出して exit 0（承認はしないので、通常の権限確認はそのまま働く）。禁止時間帯・ハードリミットでは設定に応じて待機（自動再開）か deny |
 | `monban hook post` | PostToolUse フック。ソフトリミット到達時にセッションごとに一度だけ警告を注入（注入しないときは `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` を出力） |
 | `monban statusline` | statusline 用に 1 行出力（例: `monban $3.20/$10.00 32%`） |
 | `monban init` | settings.json にフック設定を組み込む |
@@ -202,7 +202,9 @@ Claude Code 起動後に環境変数は変えられないので、**実行中の
 
 ### 出力とログ
 
-- フックの stdout には判定 JSON だけを出します。許可時も、Claude Code が空の stdout を警告扱いしないよう、pre は `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}`、post は `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` を出します（設定ファイルが無い・不正・無効化中の場合も同じ）。
+- フックはどの経路でも exit 0 で終わり、stdout には Claude Code の公式スキーマに沿った JSON オブジェクトを 1 つだけ出します。止めないときは、pre は `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}`、post は `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` を出します（設定ファイルが無い・不正・無効化中の場合も同じ）。
+- pre は `permissionDecision: "allow"` を返しません。`allow` は権限プロンプトを飛ばしてツールを自動承認してしまうためです。monban は止めるだけで、承認は通常の権限フロー（settings の allow/ask/deny ルールやユーザーの確認）に任せます。
+- 判定中に予期しない内部エラー（panic）が起きても、フックは異常終了しません。pre は `fail_mode` に従い（`open` なら判定なし、`closed` なら deny）、post は何もしない応答を返します。エラー内容は stderr に出ます。
 - ログは `MONBAN_DEBUG=1` のときだけ stderr に出ます。
 
 ### ソフトリミットの警告

@@ -201,16 +201,34 @@ func (a *App) loadForHook() *config.Config {
 	return cfg
 }
 
+// hookPre は PreToolUse フック。どの経路でも stdout には正式形の JSON を 1 つだけ書き、exit 0 で返す。
 func (a *App) hookPre(ctx context.Context) int {
+	if err := hook.WriteDecision(a.Stdout, a.preDecision(ctx)); err != nil {
+		a.debugf("write: %v", err)
+	}
+	return 0
+}
+
+// preDecision は pre フックの判定を返す。フックとして無効なら Allow（判定なし）。
+// 判定中に panic したら、exit 2（PreToolUse ではブロック扱い）で落ちないよう recover し、
+// 設定を読めていれば fail_mode に従って判定する（読めていなければ Allow）。
+func (a *App) preDecision(ctx context.Context) (d hook.Decision) {
+	var cfg *config.Config
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(a.Stderr, "monban: panic in hook pre: %v\n", r)
+			d = hook.Allow()
+			if cfg != nil && !guard.AllowOnFetchError(cfg.Budget) {
+				d = hook.Deny(guard.InternalErrorReason(r))
+			}
+		}
+	}()
 	if _, err := hook.ReadInput(a.Stdin); err != nil {
 		a.debugf("hook input: %v", err)
 	}
-	cfg := a.loadForHook()
+	cfg = a.loadForHook()
 	if cfg == nil {
-		if err := hook.WritePreAllow(a.Stdout); err != nil {
-			a.debugf("write: %v", err)
-		}
-		return 0
+		return hook.Allow()
 	}
 	cfgPath, _ := a.configPath()
 	maxWait := a.MaxWait
@@ -226,27 +244,37 @@ func (a *App) hookPre(ctx context.Context) int {
 		MaxWait:  maxWait,
 		Logf:     a.debugf,
 	}
-	if err := hook.WriteDecision(a.Stdout, p.Run(ctx)); err != nil {
+	return p.Run(ctx)
+}
+
+// hookPost は PostToolUse フック。どの経路でも stdout には正式形の JSON を 1 つだけ書き、exit 0 で返す。
+func (a *App) hookPost(ctx context.Context) int {
+	if err := hook.WriteAdditionalContext(a.Stdout, a.postContext(ctx)); err != nil {
 		a.debugf("write: %v", err)
 	}
 	return 0
 }
 
-func (a *App) hookPost(ctx context.Context) int {
+// postContext は post フックで注入する文面を返す（空なら無操作）。panic したら recover して無操作にする。
+func (a *App) postContext(ctx context.Context) (text string) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(a.Stderr, "monban: panic in hook post: %v\n", r)
+			text = ""
+		}
+	}()
 	in, err := hook.ReadInput(a.Stdin)
 	if err != nil {
 		a.debugf("hook input: %v", err)
 	}
 	cfg := a.loadForHook()
 	if cfg == nil {
-		a.writePostNoop()
-		return 0
+		return ""
 	}
 	sp, err := a.statePath()
 	if err != nil {
 		a.debugf("state path: %v", err)
-		a.writePostNoop()
-		return 0
+		return ""
 	}
 	p := &hook.Post{
 		Config: cfg,
@@ -255,16 +283,7 @@ func (a *App) hookPost(ctx context.Context) int {
 		Now:    a.Now,
 		Logf:   a.debugf,
 	}
-	if err := hook.WriteAdditionalContext(a.Stdout, p.Run(ctx, in.SessionID)); err != nil {
-		a.debugf("write: %v", err)
-	}
-	return 0
-}
-
-func (a *App) writePostNoop() {
-	if err := hook.WritePostNoop(a.Stdout); err != nil {
-		a.debugf("write: %v", err)
-	}
+	return p.Run(ctx, in.SessionID)
 }
 
 func (a *App) statusline(ctx context.Context) int {

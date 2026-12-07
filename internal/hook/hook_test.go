@@ -379,7 +379,8 @@ func TestWriteDecisionDenyFormat(t *testing.T) {
 	}
 }
 
-func TestWriteDecisionAllowFormat(t *testing.T) {
+// 許可は permissionDecision を含まない「判定なし」の形にする。"allow" は権限プロンプトを飛ばして自動承認してしまう。
+func TestWriteDecisionAllowIsNoDecision(t *testing.T) {
 	var buf bytes.Buffer
 	if err := WriteDecision(&buf, Allow()); err != nil {
 		t.Fatal(err)
@@ -387,7 +388,7 @@ func TestWriteDecisionAllowFormat(t *testing.T) {
 	if !json.Valid(buf.Bytes()) {
 		t.Fatalf("allow output is not valid JSON: %q", buf.String())
 	}
-	want := `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}` + "\n"
+	want := `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}` + "\n"
 	if buf.String() != want {
 		t.Errorf("got  %s\nwant %s", buf.String(), want)
 	}
