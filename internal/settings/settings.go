@@ -50,19 +50,18 @@ func QuoteIfNeeded(p string) string {
 	return p
 }
 
-// isMonbanHook は entry が monban の hook sub のエントリかを判定する。
-// exec form（command がバイナリ、args が ["hook", sub]）と、
-// 旧来の shell form（command が "<path> hook <sub>"）の両方を認識する。
+// isMonbanHook は entry が monban の hook sub の exec form エントリ
+// （command が monban バイナリ、args が ["hook", sub]）かを判定する。
 func isMonbanHook(entry object, sub string) bool {
-	cmd := entry.getString("command")
-	if !strings.Contains(cmd, "monban") {
+	if !strings.Contains(entry.getString("command"), "monban") {
 		return false
 	}
-	if raw, ok := entry.get("args"); ok {
-		var args []string
-		return json.Unmarshal(raw, &args) == nil && len(args) == 2 && args[0] == "hook" && args[1] == sub
+	raw, ok := entry.get("args")
+	if !ok {
+		return false
 	}
-	return strings.Contains(cmd, "hook "+sub)
+	var args []string
+	return json.Unmarshal(raw, &args) == nil && len(args) == 2 && args[0] == "hook" && args[1] == sub
 }
 
 // hookEntry は monban の exec form エントリを作る。base の他のキーは後ろに残す。
@@ -157,8 +156,7 @@ func compact(b []byte) ([]byte, error) {
 
 // updateEvent は hooks[event] の monban エントリを exe の exec form に更新する。
 // exe が空なら monban エントリを取り除く。
-// 既存の monban エントリ（旧 shell form を含む）が単独のグループにあれば
-// その場で更新し、重複は取り除く。
+// 既存の monban エントリが単独のグループにあればその場で更新し、重複は取り除く。
 func updateEvent(hooks *object, event, sub, exe string, timeout int) error {
 	var groups []json.RawMessage
 	if raw, ok := hooks.get(event); ok && string(bytes.TrimSpace(raw)) != "null" {

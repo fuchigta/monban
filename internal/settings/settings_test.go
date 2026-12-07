@@ -162,7 +162,7 @@ func TestApplyPreservesOtherKeysAndOrder(t *testing.T) {
 
 func TestApplyUpdatesExistingEntryInPlace(t *testing.T) {
 	orig := `{"hooks": {"PreToolUse": [
-  {"matcher": "*", "hooks": [{"type": "command", "command": "/old/path/monban hook pre", "timeout": 100}]},
+  {"matcher": "*", "hooks": [{"type": "command", "command": "/old/path/monban", "args": ["hook", "pre"], "timeout": 100, "statusMessage": "x"}]},
   {"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}]}
 ]}}`
 	res, err := Apply([]byte(orig), installOpts())
@@ -179,13 +179,17 @@ func TestApplyUpdatesExistingEntryInPlace(t *testing.T) {
 	if pre[1].Hooks[0].Command != "other" {
 		t.Errorf("other group changed: %+v", pre[1])
 	}
+	// monban エントリの未知のキーは保持する。
+	if !strings.Contains(string(res.Data), `"statusMessage": "x"`) {
+		t.Errorf("extra keys should be kept: %s", res.Data)
+	}
 }
 
 func TestApplyRemovesDuplicates(t *testing.T) {
 	orig := `{"hooks": {"PreToolUse": [
-  {"matcher": "*", "hooks": [{"type": "command", "command": "monban hook pre"}]},
-  {"matcher": "*", "hooks": [{"type": "command", "command": "monban hook pre"}]},
-  {"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}, {"type": "command", "command": "monban hook pre"}]}
+  {"matcher": "*", "hooks": [{"type": "command", "command": "monban", "args": ["hook", "pre"]}]},
+  {"matcher": "*", "hooks": [{"type": "command", "command": "monban", "args": ["hook", "pre"]}]},
+  {"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}, {"type": "command", "command": "monban", "args": ["hook", "pre"]}]}
 ]}}`
 	res, err := Apply([]byte(orig), installOpts())
 	if err != nil {
@@ -333,69 +337,6 @@ func TestApplyInvalidJSON(t *testing.T) {
 	}
 }
 
-func TestApplyMigratesShellFormToExecForm(t *testing.T) {
-	// v0.1.x までの init が書いた shell form（クォート付きパスを含む）。
-	orig := `{"model": "opus", "hooks": {
-  "PreToolUse": [
-    {"matcher": "*", "hooks": [{"type": "command", "command": "\"/Users/a b/monban\" hook pre", "timeout": 43200}]},
-    {"matcher": "Bash", "hooks": [{"type": "command", "command": "other-tool check"}]}
-  ],
-  "PostToolUse": [
-    {"matcher": "*", "hooks": [{"type": "command", "command": "C:/Tools/monban.exe hook post", "timeout": 60, "statusMessage": "x"}]}
-  ]
-}}`
-	res, err := Apply([]byte(orig), installOpts())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !res.Changed {
-		t.Error("should be changed")
-	}
-	p := parse(t, res.Data)
-	pre := p.Hooks["PreToolUse"]
-	if len(pre) != 2 || len(pre[0].Hooks) != 1 || !isExecForm(pre[0].Hooks[0], "pre", 43200) {
-		t.Fatalf("PreToolUse should be migrated in place: %+v", pre)
-	}
-	if pre[1].Hooks[0].Command != "other-tool check" {
-		t.Errorf("other hook changed: %+v", pre[1])
-	}
-	post := p.Hooks["PostToolUse"]
-	if len(post) != 1 || len(post[0].Hooks) != 1 || !isExecForm(post[0].Hooks[0], "post", 60) {
-		t.Fatalf("PostToolUse should be migrated: %+v", post)
-	}
-	if strings.Contains(string(res.Data), "hook pre\"") || strings.Contains(string(res.Data), "hook post\"") {
-		t.Errorf("shell form should not remain: %s", res.Data)
-	}
-	// monban エントリの未知のキーは保持する。
-	if !strings.Contains(string(res.Data), `"statusMessage": "x"`) {
-		t.Errorf("extra keys should be kept: %s", res.Data)
-	}
-
-	again, err := Apply(res.Data, installOpts())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again.Changed {
-		t.Errorf("re-apply after migration should not change:\n%s", again.Data)
-	}
-}
-
-func TestApplyMixedFormsDeduplicated(t *testing.T) {
-	// 旧 shell form と新 exec form が混在していても 1 つにまとまる。
-	orig := `{"hooks": {"PreToolUse": [
-  {"matcher": "*", "hooks": [{"type": "command", "command": "/old/monban hook pre"}]},
-  {"matcher": "*", "hooks": [{"type": "command", "command": "/new/monban", "args": ["hook", "pre"]}]}
-]}}`
-	res, err := Apply([]byte(orig), installOpts())
-	if err != nil {
-		t.Fatal(err)
-	}
-	pre := parse(t, res.Data).Hooks["PreToolUse"]
-	if len(pre) != 1 || len(pre[0].Hooks) != 1 || !isExecForm(pre[0].Hooks[0], "pre", 43200) {
-		t.Errorf("PreToolUse = %+v", pre)
-	}
-}
-
 func TestApplyExecFormDetectionUsesArgs(t *testing.T) {
 	// args が hook pre でない monban エントリは PreToolUse の monban フックとみなさない。
 	orig := `{"hooks": {"PreToolUse": [
@@ -411,15 +352,15 @@ func TestApplyExecFormDetectionUsesArgs(t *testing.T) {
 	}
 }
 
-func TestApplyUninstallBothForms(t *testing.T) {
+func TestApplyUninstallLeavesShellForm(t *testing.T) {
+	// shell form のエントリは monban のフックとみなさず、他人のフックと同様に触らない。
 	orig := `{"hooks": {
   "PreToolUse": [
     {"matcher": "*", "hooks": [{"type": "command", "command": "/old/monban hook pre"}]},
-    {"matcher": "*", "hooks": [{"type": "command", "command": "/new/monban", "args": ["hook", "pre"]}]},
-    {"matcher": "Bash", "hooks": [{"type": "command", "command": "other"}]}
+    {"matcher": "*", "hooks": [{"type": "command", "command": "/new/monban", "args": ["hook", "pre"]}]}
   ],
   "PostToolUse": [
-    {"matcher": "*", "hooks": [{"type": "command", "command": "/new/monban", "args": ["hook", "post"]}, {"type": "command", "command": "/old/monban hook post"}]}
+    {"matcher": "*", "hooks": [{"type": "command", "command": "/new/monban", "args": ["hook", "post"]}]}
   ]
 }}`
 	res, err := Apply([]byte(orig), Options{Uninstall: true})
@@ -428,14 +369,11 @@ func TestApplyUninstallBothForms(t *testing.T) {
 	}
 	p := parse(t, res.Data)
 	pre := p.Hooks["PreToolUse"]
-	if len(pre) != 1 || pre[0].Hooks[0].Command != "other" {
+	if len(pre) != 1 || len(pre[0].Hooks) != 1 || pre[0].Hooks[0].Command != "/old/monban hook pre" {
 		t.Errorf("PreToolUse = %+v", pre)
 	}
 	if _, ok := p.Hooks["PostToolUse"]; ok {
 		t.Errorf("PostToolUse should be removed: %s", res.Data)
-	}
-	if strings.Contains(string(res.Data), "monban") {
-		t.Errorf("uninstall left monban: %s", res.Data)
 	}
 }
 
