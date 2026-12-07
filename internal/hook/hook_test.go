@@ -411,8 +411,17 @@ func TestWriteAdditionalContextFormat(t *testing.T) {
 	if err := WriteAdditionalContext(&buf, ""); err != nil {
 		t.Fatal(err)
 	}
-	if !json.Valid(buf.Bytes()) || buf.String() != "{}\n" {
-		t.Errorf("empty context should write {}, got %q", buf.String())
+	const noop = `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` + "\n"
+	if !json.Valid(buf.Bytes()) || buf.String() != noop {
+		t.Errorf("empty context should write %q, got %q", noop, buf.String())
+	}
+
+	buf.Reset()
+	if err := WritePostNoop(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != noop {
+		t.Errorf("WritePostNoop wrote %q, want %q", buf.String(), noop)
 	}
 }
 

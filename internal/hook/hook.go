@@ -208,6 +208,12 @@ type postOutput struct {
 	} `json:"hookSpecificOutput"`
 }
 
+type postNoopOutput struct {
+	HookSpecificOutput struct {
+		HookEventName string `json:"hookEventName"`
+	} `json:"hookSpecificOutput"`
+}
+
 type preAllowOutput struct {
 	HookSpecificOutput struct {
 		HookEventName      string `json:"hookEventName"`
@@ -236,12 +242,16 @@ func WritePreAllow(w io.Writer) error {
 	return writeJSON(w, o)
 }
 
-// WritePostNoop は post フックの何もしない応答（{}）を書く。
+// WritePostNoop は post フックの何もしない応答を書く。
+// hookSpecificOutput は hookEventName が必須で、PostToolUse 固有のフィールドはすべて任意のため、
+// {"hookSpecificOutput":{"hookEventName":"PostToolUse"}} が無操作の正式形になる。
 func WritePostNoop(w io.Writer) error {
-	return writeJSON(w, struct{}{})
+	var o postNoopOutput
+	o.HookSpecificOutput.HookEventName = "PostToolUse"
+	return writeJSON(w, o)
 }
 
-// WriteAdditionalContext は post フックの注入文を stdout に書く。空なら no-op の {} を書く。
+// WriteAdditionalContext は post フックの注入文を stdout に書く。空なら WritePostNoop の無操作応答を書く。
 func WriteAdditionalContext(w io.Writer, text string) error {
 	if text == "" {
 		return WritePostNoop(w)

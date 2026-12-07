@@ -82,7 +82,7 @@ func fp(v float64) *float64 { return &v }
 
 const (
 	preAllowJSON = `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}` + "\n"
-	postNoopJSON = "{}\n"
+	postNoopJSON = `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` + "\n"
 )
 
 // assertStdoutJSON は stdout が非空かつ有効な JSON で、want と一致することを確かめる。
@@ -119,6 +119,32 @@ func TestHookPostNoConfig(t *testing.T) {
 	assertStdoutJSON(t, te.stdout, postNoopJSON)
 	if te.stderr.Len() != 0 {
 		t.Errorf("stderr=%q", te.stderr)
+	}
+}
+
+func TestHookPostInactiveNoopJSON(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, te *testEnv)
+	}{
+		{"bypassed by MONBAN_OFF", func(t *testing.T, te *testEnv) {
+			te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n")
+			te.env["MONBAN_OFF"] = "1"
+		}},
+		{"invalid config", func(t *testing.T, te *testEnv) {
+			te.writeConfig(t, "this is not toml = = =\n")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			te := newTestEnv(t)
+			tc.setup(t, te)
+			te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PostToolUse"}`)
+			if code := te.app.Run(context.Background(), []string{"hook", "post"}); code != 0 {
+				t.Fatalf("exit %d", code)
+			}
+			assertStdoutJSON(t, te.stdout, postNoopJSON)
+		})
 	}
 }
 
@@ -264,7 +290,7 @@ func TestHookPostWarnsOnce(t *testing.T) {
 	te.stdout.Reset()
 	te.app.Stdin = strings.NewReader(`{"session_id":"s1","hook_event_name":"PostToolUse"}`)
 	te.app.Run(context.Background(), []string{"hook", "post"})
-	// 2回目は警告を注入せず no-op の {} だけを返す。
+	// 2回目は警告を注入せず 無操作の正式形 JSON だけを返す。
 	assertStdoutJSON(t, te.stdout, postNoopJSON)
 }
 
