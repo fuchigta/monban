@@ -1,0 +1,17 @@
+# cccc (https://github.com/moznion/cccc) の複雑度検査設定。
+# CI の .github/workflows/complexity.yml とローカルの `cccc .` で同じ設定を使う。
+languages = ["go"]
+
+# テストファイルは計測対象から外す。複雑度のゲートは本番コードを見るためのもので、
+# テストは素直に書く方針のため。
+exclude = ["**/*_test.go"]
+
+# 閾値は「現状より悪化させない」ためのラチェット。
+# 標準的な目安（認知的 15・循環的 10）では既存コードが通らないため、既存コードを直さずに
+# 導入しつつ、これ以上複雑な関数を増やさないよう、導入時点の実測最大値 +2 に置く。
+# 2026-12-12 の実測（cccc v1.8.6、テスト除外後 12 ファイル・108 関数）:
+#   認知的複雑度 max 34・循環的複雑度 max 24（いずれも internal/cli/cli.go の (*App).check）
+#   次点は認知的 29（internal/hook/hook.go の Run）、循環的 22（internal/config/config.go の validate）
+# リファクタで最大値が下がったら、この閾値も下げて締めていく。
+max-cognitive = 36
+max-cyclomatic = 26
