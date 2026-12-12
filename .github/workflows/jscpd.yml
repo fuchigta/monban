@@ -1,0 +1,37 @@
+name: jscpd
+
+# コピー＆ペーストによる重複が増えていないかを確かめる。jscpd は go.mod の依存に入れず
+# (CI だけで使う)、npx の版指定で固定する。設定は .jscpd.json にあり、JSON には
+# コメントを書けないので設定の根拠はここに残す。
+#
+# - 版: jscpd 5.4.3 (Rust エンジン)。Go・YAML・Markdown (README のコードブロックを含む)・TOML を測る
+# - 検出の基準: 既定値 (min-tokens 50・min-lines 5・mode mild) で exact のみ。
+#   .gitignore は既定で除外される
+# - 実測 (2026-12-12、この jscpd.yml を含めて 19 ファイル): 0 クローン、重複率は行 0.00%・トークン 0.00%
+# - threshold: 行の重複率と比べられ、超えたときだけ失敗する。実測が 0% なので 0.5 に置き、
+#   重複が入れば落ちるラチェットとして扱う (既存ブロックの写しを一時的に入れると
+#   失敗することを確認済み)
+# - ignore:
+#   - **/*_test.go: テーブル駆動テストは性質上似た形が並び、ゲートで見たいのは本番コードの
+#     重複であるため外す。テストを含めると 28 ファイル・10 クローン・行 1.37%・トークン 1.55% で、
+#     クローンはすべてテスト同士 (cli_test.go 内 7 件・settings_test.go 内 2 件・guard_test.go 内 1 件)
+#   - テスト以外は除外しない (README・ワークフロー YAML からクローンは出ていない)
+#   - 手元で測るときは --ignore を渡さず .jscpd.json を使う。CLI の --ignore は .jscpd.json の
+#     ignore に足されるのではなく置き換えるため、数値がずれる
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  jscpd:
+    name: jscpd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: jscpd
+        run: npx --yes jscpd@5.4.3 --no-tips --no-colors .
