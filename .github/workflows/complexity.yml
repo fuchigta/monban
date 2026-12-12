@@ -1,0 +1,19 @@
+name: complexity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  complexity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: moznion/cccc-action@v1.1.2
+        with:
+          version: v1.8.6
+          path: .
