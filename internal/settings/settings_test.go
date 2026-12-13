@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -449,5 +450,47 @@ func TestInstallFileUninstallMissing(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Error("uninstall should not create a file")
+	}
+}
+
+// 既存ファイルのパーミッションを、書き込み後のファイルとバックアップに引き継ぐ。
+func TestInstallFileKeepsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix のパーミッションビットを前提にする")
+	}
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallFile(path, installOpts()); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{path, path + ".bak"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != 0o600 {
+			t.Errorf("%s perm = %o, want 600", p, got)
+		}
+	}
+}
+
+// 本体の書き込みに失敗したらエラーを返す。存在しないディレクトリを指す
+// シンボリックリンクにすると、root でも書き込みが失敗する。
+func TestInstallFileWriteError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("シンボリックリンクの作成に権限が要る")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := os.Symlink(filepath.Join(dir, "missing", "settings.json"), path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallFile(path, installOpts()); err == nil {
+		t.Error("InstallFile should fail when the settings file cannot be written")
 	}
 }

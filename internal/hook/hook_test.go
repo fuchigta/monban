@@ -607,3 +607,59 @@ window_reset = "00:00"
 		t.Errorf("warning = %q", got)
 	}
 }
+
+// 禁止時間帯の待機は MaxWait の残りで切り詰め、ちょうど MaxWait に達したら追加で待たずに deny する。
+func TestPreWindowSleepTrimmedToMaxWait(t *testing.T) {
+	cfg := mustConfig(t, "[[windows]]\nstart = \"09:00\"\nend = \"18:00\"")
+	clk := &fakeClock{now: monday10}
+	p := newPre(cfg, clk, nil)
+	p.MaxWait = 45 * time.Second
+	if d := p.Run(context.Background()); d.Allow {
+		t.Fatal("want deny at max wait")
+	}
+	want := []time.Duration{30 * time.Second, 15 * time.Second}
+	if len(clk.slept) != len(want) || clk.slept[0] != want[0] || clk.slept[1] != want[1] {
+		t.Errorf("slept %v, want %v", clk.slept, want)
+	}
+}
+
+func TestPreBudgetSleepInterrupted(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	clk := &fakeClock{now: monday10}
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 10, MaxBudget: fp(10)}}
+	p := newPre(cfg, clk, src)
+	p.Sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	d := p.Run(context.Background())
+	if d.Allow || !strings.Contains(d.Reason, "待機中に中断されました: "+context.Canceled.Error()) {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+// 0 以下の待機は 1 秒に切り上げる（0 で回すと取得を連打する）。
+func TestPreSleepRoundsUpNonPositive(t *testing.T) {
+	for _, d := range []time.Duration{0, -time.Second} {
+		clk := &fakeClock{now: monday10}
+		p := newPre(mustConfig(t, ""), clk, nil)
+		if err := p.sleep(context.Background(), d); err != nil {
+			t.Fatal(err)
+		}
+		if len(clk.slept) != 1 || clk.slept[0] != time.Second {
+			t.Errorf("sleep(%v) slept %v, want [1s]", d, clk.slept)
+		}
+	}
+}
+
+// 警告済みフラグはちょうど保持期間（7 日）までは残し、それより古いものだけ消す。
+func TestPostKeepsFlagAtRetentionBoundary(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	store := state.Store{Path: filepath.Join(t.TempDir(), "state.json")}
+	_ = store.Update(func(s *state.State) {
+		s.Warned = map[string]time.Time{"edge": monday10.Add(-warnedRetention)}
+	})
+	src := &fakeSource{info: litellm.KeyInfo{Spend: 9, MaxBudget: fp(10)}}
+	p := &Post{Config: cfg, Source: src, Store: store, Now: func() time.Time { return monday10 }}
+	p.Run(context.Background(), "new")
+	if _, ok := store.Load().Warned["edge"]; !ok {
+		t.Error("flag exactly at the retention boundary should be kept")
+	}
+}

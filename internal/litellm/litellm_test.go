@@ -2,6 +2,7 @@ package litellm
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -123,5 +124,61 @@ func TestFetchKeyInfo(t *testing.T) {
 	c.APIKey = ""
 	if _, err := c.FetchKeyInfo(context.Background()); err == nil {
 		t.Error("empty key should fail without request")
+	}
+}
+
+// roundTripFunc はネットワークに出ずに応答を返す http.RoundTripper。スキームを問わない。
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func cannedClient(status int, body string) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: status,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     http.Header{},
+			Request:    r,
+		}, nil
+	})}
+}
+
+// 指定した HTTP クライアントを使う。URL は既定の Transport が扱えない独自スキームにし、
+// 既定のクライアントに差し替わると即座に失敗する（ネットワークには出ない）。
+func TestFetchKeyInfoUsesGivenClient(t *testing.T) {
+	c := &Client{BaseURL: "monban-test://litellm", APIKey: "sk-test", HTTP: cannedClient(http.StatusOK, `{"spend": 1.5}`)}
+	ki, err := c.FetchKeyInfo(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ki.Spend != 1.5 {
+		t.Errorf("spend = %v", ki.Spend)
+	}
+}
+
+// エラー応答の本文は 200 文字までそのまま、超えたら 200 文字で切って "..." を付ける。
+func TestFetchKeyInfoErrorSnippet(t *testing.T) {
+	for _, tt := range []struct {
+		body, want string
+	}{
+		{strings.Repeat("a", 200), "HTTP 500: " + strings.Repeat("a", 200)},
+		{strings.Repeat("b", 201), "HTTP 500: " + strings.Repeat("b", 200) + "..."},
+	} {
+		c := &Client{BaseURL: "monban-test://litellm", APIKey: "sk-test", HTTP: cannedClient(http.StatusInternalServerError, tt.body)}
+		_, err := c.FetchKeyInfo(context.Background())
+		if err == nil || !strings.HasSuffix(err.Error(), tt.want) {
+			t.Errorf("body len %d: err = %v, want suffix %q", len(tt.body), err, tt.want)
+		}
+	}
+}
+
+// max_budget = 0 は「上限なし」扱い（0 を上限にするとすべて超過になる）。
+func TestParseKeyInfoZeroMaxBudget(t *testing.T) {
+	ki, err := ParseKeyInfo([]byte(`{"spend": 1, "max_budget": 0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ki.MaxBudget != nil {
+		t.Errorf("MaxBudget = %v, want nil", *ki.MaxBudget)
 	}
 }

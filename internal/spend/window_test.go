@@ -159,6 +159,16 @@ func TestApplyWindow(t *testing.T) {
 			wantChanged: false,
 		},
 		{
+			name:        "counter equals baseline: nothing spent yet, not a reset",
+			cur:         &state.Window{Start: start, Baseline: 100, Counter: "total_spend"},
+			counter:     100,
+			counterName: "total_spend",
+			fetchedAt:   now,
+			wantNext:    state.Window{Start: start, Baseline: 100, Counter: "total_spend"},
+			wantEff:     0,
+			wantChanged: false,
+		},
+		{
 			name:        "counter kind changed: start over",
 			cur:         &state.Window{Start: start, Baseline: 3, Counter: "spend"},
 			counter:     500,

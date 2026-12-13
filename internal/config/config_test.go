@@ -240,3 +240,84 @@ func TestParseWindowReset(t *testing.T) {
 		t.Error("window_reset should be off by default")
 	}
 }
+
+// 0 や負値を拒否する検証の境界。0 を受け付けると比率・金額ではすべてのリクエストが
+// 閾値超えになり、cache_ttl_seconds = 0（キャッシュ無効）は正当な設定として通る必要がある。
+func TestParseValidationBoundaries(t *testing.T) {
+	for _, tt := range []struct{ toml, want string }{
+		{"[budget]\nsoft_ratio = 0.0", "budget.soft_ratio"},
+		{"[budget]\nsoft_usd = 0.0", "budget.soft_usd"},
+		{"[budget]\nhard_usd = 0.0", "budget.hard_usd"},
+		{"[budget]\ncache_ttl_seconds = -1", "budget.cache_ttl_seconds"},
+	} {
+		_, err := Parse(tt.toml)
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Parse(%q) err = %v, want containing %q", tt.toml, err, tt.want)
+		}
+	}
+
+	cfg, err := Parse("[budget]\ncache_ttl_seconds = 0")
+	if err != nil {
+		t.Fatalf("cache_ttl_seconds = 0 should be accepted: %v", err)
+	}
+	if cfg.Budget.CacheTTLSeconds != 0 {
+		t.Errorf("CacheTTLSeconds = %d, want 0", cfg.Budget.CacheTTLSeconds)
+	}
+}
+
+func TestParseAcceptsHTTPBaseURL(t *testing.T) {
+	cfg, err := Parse("[litellm]\nbase_url = \"http://localhost:4000\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LiteLLM.BaseURL != "http://localhost:4000" {
+		t.Errorf("BaseURL = %q", cfg.LiteLLM.BaseURL)
+	}
+}
+
+// 終了が開始「以前」なら日を跨ぐ扱い（開始 = 終了は Parse が拒否するが、Overnight の定義としては true）。
+func TestWindowOvernight(t *testing.T) {
+	for _, tt := range []struct {
+		start, end int
+		want       bool
+	}{
+		{540, 1080, false},
+		{1320, 360, true},
+		{540, 540, true},
+	} {
+		if got := (Window{StartMin: tt.start, EndMin: tt.end}).Overnight(); got != tt.want {
+			t.Errorf("Overnight(%d-%d) = %v, want %v", tt.start, tt.end, got, tt.want)
+		}
+	}
+}
+
+func TestPathDefault(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("AppData", dir)
+	t.Setenv("HOME", dir)
+	want, err := os.UserConfigDir()
+	if err != nil {
+		t.Skipf("UserConfigDir: %v", err)
+	}
+	got, err := Path(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(want, "monban", "config.toml"); got != want {
+		t.Errorf("Path = %q, want %q", got, want)
+	}
+}
+
+func TestPathUserConfigDirError(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("AppData", "")
+	t.Setenv("HOME", "")
+	t.Setenv("home", "")
+	if _, err := os.UserConfigDir(); err == nil {
+		t.Skip("UserConfigDir does not fail on this platform")
+	}
+	if got, err := Path(func(string) string { return "" }); err == nil {
+		t.Errorf("Path = %q, want error", got)
+	}
+}
