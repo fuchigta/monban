@@ -46,3 +46,13 @@ end = "18:00"
 		})
 	}
 }
+
+// ハード閾値が 0 でも 0 除算せず 0% と表示する（Parse は hard_usd = 0 を拒否するが FormatStatus は守る）。
+func TestFormatStatusZeroHard(t *testing.T) {
+	cfg := mustConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"")
+	cfg.Budget.HardUSD = fp(0)
+	got := FormatStatus(StatusInput{Config: cfg, GuardActive: true, Info: &litellm.KeyInfo{Spend: 1}})
+	if want := "monban $1.00/$0.00 0% ⛔"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

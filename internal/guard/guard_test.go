@@ -358,3 +358,12 @@ func TestReasonsWithWindow(t *testing.T) {
 		}
 	}
 }
+
+// リセット時刻 + margin がちょうど今なら、待ち時間 0 を返さず interval を返す。
+func TestBudgetWaitResetJustNow(t *testing.T) {
+	now := at(7, 12, 0)
+	reset := now.Add(-30 * time.Second)
+	if got := BudgetWait(litellm.KeyInfo{BudgetResetAt: &reset}, now, time.Minute, 30*time.Second); got != time.Minute {
+		t.Errorf("BudgetWait = %v, want 1m", got)
+	}
+}
