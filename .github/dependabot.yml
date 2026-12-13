@@ -1,0 +1,23 @@
+# Dependabot の更新設定。ワークフローではないので Actions の実行枠は消費しない。
+#
+# 対象は github-actions のみ。Go（gomod）の依存はリポジトリ設定の Dependabot security
+# updates（グループ化あり）で更新 PR が立ち、それを別のフローで受けているため、ここに gomod の
+# version updates は入れない（入れると gomod 側の PR の立ち方が変わる）。
+#
+# commit-message.prefix を指定しているのは、既定のメッセージ（"Bump x from 1 to 2"）が
+# Conventional Commits ではないため。prefix を付けると "build(deps): ..." の形になる。
+# groups でまとめているのは、Action の数だけ PR が立つのを避け、週 1 回 1 本で受け取るため。
+version: 2
+updates:
+  # Actions のピン留め（actions/checkout@v7 など）は自分では気付けないので追随させる。
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+    groups:
+      github-actions:
+        patterns: ["*"]
