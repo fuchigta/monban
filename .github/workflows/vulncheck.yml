@@ -1,0 +1,32 @@
+name: vulncheck
+
+# 依存モジュールと標準ライブラリの脆弱性を定期的に確かめる。脆弱性データベースを
+# 取りに行くため、同じコードでも日によって結果が変わりうる。push や PR の合否には
+# 使わず、定期実行と手動実行だけにする。
+on:
+  schedule:
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # 標準ライブラリの脆弱性は解析に使う Go のバージョンで決まる。配布バイナリは
+      # release.yml が stable でビルドしているため、ここも同じ stable で解析する
+      # （go.mod の go 1.23 は動作を保証する最低バージョンで、配布には使っていない）。
+      # govulncheck 自体のビルドに要る Go は、go コマンドが tools/govulncheck/go.mod を
+      # 見て取得する。
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: true
+
+      - name: govulncheck
+        run: bash scripts/tool.sh govulncheck ./...
