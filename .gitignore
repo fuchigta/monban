@@ -13,3 +13,6 @@ config.toml
 .DS_Store
 .idea/
 .vscode/
+
+# カバレッジの計測結果（scripts/coverage.sh）
+cover.out

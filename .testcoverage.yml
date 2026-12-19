@@ -1,0 +1,57 @@
+# go-test-coverage の設定（bash scripts/coverage.sh から使う）。
+# パッケージごとのカバレッジが基準値を下回ったら不合格にする。
+#
+# 基準値の決め方（ラチェット）:
+# - 実測値の整数部（切り捨て）に置く。上がったら同じコミットで引き上げ、下げない
+# - カバレッジの文の数え方は Go のバージョンで変わる（例: 同じテストでも go1.27.1 では
+#   internal/cli が 85.7%、go1.23.0 では 84.7%）。そのため値は必ず scripts/coverage.sh
+#   （go.mod の toolchain の行、無ければ go の行の版に GOTOOLCHAIN を固定する）で測る
+# - go.mod の go の行（toolchain の行を足したときはその版）を上げたときは、同じ PR で
+#   scripts/coverage.sh を流して全パッケージを測り直すこと。文の数え方が変わって値が
+#   下がった場合に限り、テストの届く区間が変更前と同一だと coverprofile で確かめたうえで、
+#   基準値を新しい実測値の整数部に下げてよい
+#
+# 実測（2026-12-19、go1.23.0。go.mod の go 1.23 から決まる版。go1.23.12 でも同値で、
+# 5 回測って揺れなし）:
+#   internal/cli       84.7%  -> 84
+#   internal/config    97.8%  -> 97
+#   internal/guard     97.2%  -> 97
+#   internal/hook      92.1%  -> 92
+#   internal/litellm   90.6%  -> 90
+#   internal/settings  88.9%  -> 88
+#   internal/spend     96.9%  -> 96
+#   internal/state     81.1%  -> 81
+#   cmd/monban          0.0%  （除外。下記）
+profile: cover.out
+
+threshold:
+  file: 0
+  package: 0
+  total: 0
+
+# cmd/monban は、シグナル処理つきの context を作って cli.NewApp(...).Run を呼び、終了コードで
+# os.Exit する配線で、テストが無い（0%）。resolveVersion には分岐（-ldflags の埋め込み・
+# ビルド情報のモジュール版・"dev"）があるが、除外せずに含めても今は基準値 0 にしかできず
+# ゲートとして意味を持たない。そのため除外し、resolveVersion のテストを足すときに
+# 除外を外して override に基準値を加える。
+exclude:
+  paths:
+    - ^cmd/monban
+
+override:
+  - path: ^internal/cli$
+    threshold: 84
+  - path: ^internal/config$
+    threshold: 97
+  - path: ^internal/guard$
+    threshold: 97
+  - path: ^internal/hook$
+    threshold: 92
+  - path: ^internal/litellm$
+    threshold: 90
+  - path: ^internal/settings$
+    threshold: 88
+  - path: ^internal/spend$
+    threshold: 96
+  - path: ^internal/state$
+    threshold: 81
