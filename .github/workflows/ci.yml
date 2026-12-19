@@ -25,3 +25,18 @@ jobs:
         run: go vet ./...
       - name: go test
         run: go test ./...
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # 計測に使う Go は scripts/coverage.sh が go.mod の版に GOTOOLCHAIN で固定する。
+      # ここで入れた Go は go コマンドの起動（ツールチェーンの取得）にだけ使う。
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      # パッケージごとの基準値と根拠は .testcoverage.yml にある。下回ったら不合格にする。
+      - name: coverage
+        run: bash scripts/coverage.sh
