@@ -4,10 +4,12 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,7 +51,9 @@ type App struct {
 	StatePath  string
 	// MaxWait は pre フックが sleep で待つ上限（0 なら hook.DefaultMaxWait）。
 	MaxWait time.Duration
-	Version string
+	// SkillsFS は同梱スキルの FS。nil なら skills.Bundled()。テストでは差し替える。
+	SkillsFS fs.FS
+	Version  string
 }
 
 // NewApp は実環境用の App を返す。
@@ -77,9 +81,12 @@ const usage = `monban - Claude Code の予算・時間帯の門番
   monban hook pre        PreToolUse フック
   monban hook post       PostToolUse フック
   monban statusline      statusline 用の 1 行を出力
+  monban status [--json] 残枠・リセット時刻・禁止時間帯・状態を表示（--json で機械可読）
   monban init [--settings <path>] [--project] [--statusline] [--force] [--uninstall]
                          settings.json にフック設定を組み込む
   monban check           現在の設定・spend・時間帯の状態を表示
+  monban skills <list|install|update|uninstall> [--dir <path> | --project] [--force] [<name>...]
+                         エージェント用スキルを ~/.claude/skills に配置・更新・削除
   monban version         バージョンを表示
 `
 
@@ -101,10 +108,14 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return 2
 	case "statusline":
 		return a.statusline(ctx)
+	case "status":
+		return a.status(ctx, args[1:])
 	case "init":
 		return a.init(args[1:])
 	case "check":
 		return a.check(ctx)
+	case "skills":
+		return a.skills(args[1:])
 	case "version", "--version", "-v":
 		fmt.Fprintf(a.Stdout, "monban %s\n", a.Version)
 		return 0
@@ -293,32 +304,79 @@ func (a *App) statusline(ctx context.Context) int {
 }
 
 func (a *App) statusText(ctx context.Context) string {
-	cfgPath, err := a.configPath()
-	if err != nil {
+	in := a.collectStatus(ctx, statusHTTPTimeout, false)
+	if in.ConfigPath == "" {
 		return ""
 	}
-	if a.bypassed(cfgPath) {
+	if in.Bypassed {
 		return "monban OFF"
 	}
-	cfg, err := config.Load(cfgPath)
-	if errors.Is(err, config.ErrNotFound) {
+	if errors.Is(in.ConfigErr, config.ErrNotFound) {
 		return ""
 	}
-	if err != nil {
+	if in.ConfigErr != nil {
 		return "monban config error"
 	}
-	in := hook.StatusInput{Config: cfg, GuardActive: a.guardActive(cfg), Now: a.Now()}
-	if in.GuardActive {
-		if src := a.source(cfg, statusHTTPTimeout); src != nil {
-			info, err := src.Get(ctx, false)
-			if err != nil {
-				in.FetchErr = err
-			} else {
-				in.Info = &info
-			}
+	return hook.FormatStatus(in)
+}
+
+// collectStatus は statusline と status --json の材料（設定・バイパス・ガード・予算情報）を集める。
+// always が false なら、バイパス中・ガード不成立のときは予算情報を取得しない（statusline の負荷を抑えるため）。
+func (a *App) collectStatus(ctx context.Context, timeout time.Duration, always bool) hook.StatusInput {
+	in := hook.StatusInput{Now: a.Now()}
+	cfgPath, err := a.configPath()
+	if err != nil {
+		in.ConfigErr = err
+		return in
+	}
+	in.ConfigPath = cfgPath
+	in.Bypassed = a.bypassed(cfgPath)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		in.ConfigErr = err
+		return in
+	}
+	in.Config = cfg
+	in.GuardActive = a.guardActive(cfg)
+	if !always && (in.Bypassed || !in.GuardActive) {
+		return in
+	}
+	if src := a.source(cfg, timeout); src != nil {
+		info, err := src.Get(ctx, false)
+		if err != nil {
+			in.FetchErr = err
+		} else {
+			in.Info = &info
 		}
 	}
-	return hook.FormatStatus(in)
+	return in
+}
+
+// status は monban status [--json]。--json なら機械可読な JSON を、無ければ statusline と同じ 1 行を出す。
+// 設定が無い・不正でも JSON として状態を返し、終了コードは 0 にする（呼び出し側が state を見て判断する）。
+func (a *App) status(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	asJSON := fs.Bool("json", false, "JSON で出力する")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(a.Stderr, "monban status: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if !*asJSON {
+		fmt.Fprintln(a.Stdout, a.statusText(ctx))
+		return 0
+	}
+	r := hook.BuildReport(a.collectStatus(ctx, checkHTTPTimeout, true))
+	enc := json.NewEncoder(a.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(r); err != nil {
+		fmt.Fprintf(a.Stderr, "monban status: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func (a *App) init(args []string) int {
