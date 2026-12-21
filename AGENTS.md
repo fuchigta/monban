@@ -1,0 +1,34 @@
+# AGENTS.md
+
+Claude Code のフックとして動く Go のシングルバイナリです。利用者向けの仕様（設定、サブコマンド、挙動）は [README.md](README.md) が正です。
+ここにはコードから見えにくいことだけを書きます。閾値・下限・対象範囲とその根拠は、各設定ファイルとスクリプトのコメントが正です。
+
+## コマンド
+
+- 静的検査とテスト: `go vet ./...` と `go test ./...`
+- カバレッジの下限: `bash scripts/coverage.sh`
+- ミューテーション: `bash scripts/mutation.sh origin/main`（main との差分だけを試す）
+- 重複の検査: `npx --yes jscpd@5.4.3 --no-tips --no-colors .`
+
+`go.mod` の `go 1.23` は動作を保証する最低バージョンです。CI は 1.23 と stable の両方で、Linux と Windows でテストするので、1.23 に無い標準ライブラリの API は使えません。
+
+## 不変条件
+
+- pre フックは、止めないときに `permissionDecision` を含まない応答を返す。`"allow"` を返すと権限プロンプトを飛ばして自動承認になる（`internal/hook/hook.go` の `WritePreNoDecision`）。
+- フックは panic しても異常終了させない。Go の panic は終了コード 2 になり、PreToolUse ではブロック扱いになる。判定の処理は `internal/cli/cli.go` の `preDecision` / `postContext` の `recover` の内側に置く。
+- `monban init` は settings.json のフックのうち自分の exec form のエントリだけを触る。別の statusLine は `--force` 無しでは上書きしない。冪等で、変更があるときだけバックアップする（README の「クイックスタート」、`internal/settings/settings.go`）。
+- API キーは環境変数から読み、設定ファイル・`state.json`・ログに書かない。
+- `monban status --json` の項目を変えたら、同梱スキルの `internal/skills/bundled/monban/status-json.md` と README も直す。意味の変更や削除では `internal/hook/report.go` の `ReportSchemaVersion` を上げる。
+
+## テストと品質ゲート
+
+- 性質テスト（rapid、主に `*_prop_test.go`）では、境界の瞬間（リセット時刻や時間帯の開始ちょうど）を生成任せにしない。引く確率が低く壊れていても通るので、生成した値から境界を導いて毎ケース確かめる。
+- カバレッジの数え方は Go の版で変わるので、`go test -cover` の値ではなく `scripts/coverage.sh` の値で比べる。下限は `.testcoverage.yml`。
+- ミューテーションの上限と、生き残りの内訳は `scripts/mutation.sh` にある。上限は上げず、テストを足すか、等価ミュータントが出ない書き方にする。
+- 複雑度（cccc）は `cccc.toml`、重複（jscpd）は `.jscpd.json` と `.github/workflows/jscpd.yml`。重複の閾値は行の重複率と比べられ、超えたときだけ落ちる。手元で `--ignore` を渡すと設定の ignore が置き換わり、値がずれる。
+- これらの値はラチェット。改善したら同じ PR で、複雑度・重複・生き残りの上限は下げ、カバレッジの下限は上げる。
+- 開発用ツールは本体の `go.mod` に入れず、`tools/<ツール名>/go.mod` で版を固定して `bash scripts/tool.sh <ツール名>` で実行する。
+
+## コミット
+
+Conventional Commits 形式で、要約は日本語です。検査で強制しているものではなく、これまでの慣習です。
