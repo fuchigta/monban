@@ -321,3 +321,52 @@ func TestPathUserConfigDirError(t *testing.T) {
 		t.Errorf("Path = %q, want error", got)
 	}
 }
+
+func TestNotifyWindowLead(t *testing.T) {
+	cfg, err := Parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Notify.WindowLeadMinutes != 30 || cfg.Notify.WindowLead() != 30*time.Minute {
+		t.Errorf("default window_lead_minutes = %d (%v), want 30", cfg.Notify.WindowLeadMinutes, cfg.Notify.WindowLead())
+	}
+	sample, err := Parse(Sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample.Notify.WindowLeadMinutes != 30 {
+		t.Errorf("sample window_lead_minutes = %d, want 30", sample.Notify.WindowLeadMinutes)
+	}
+
+	tests := []struct {
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{"0", 0, false},
+		{"1", 1, false},
+		{"1440", 1440, false},
+		{"-1", 0, true},
+		{"1441", 0, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.value, func(t *testing.T) {
+			cfg, err := Parse("[notify]\nwindow_lead_minutes = " + tc.value + "\n")
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "notify.window_lead_minutes") {
+					t.Errorf("err = %v, want notify.window_lead_minutes error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Notify.WindowLeadMinutes != tc.want {
+				t.Errorf("window_lead_minutes = %d, want %d", cfg.Notify.WindowLeadMinutes, tc.want)
+			}
+		})
+	}
+	if _, err := Parse("[notify]\nunknown = 1\n"); err == nil || !strings.Contains(err.Error(), "notify.unknown") {
+		t.Errorf("unknown key in [notify]: err = %v", err)
+	}
+}
