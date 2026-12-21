@@ -1,4 +1,4 @@
-// Package state は spend キャッシュ・集計ウィンドウのベースライン・セッションごとの警告済みフラグを
+// Package state は spend キャッシュ・集計ウィンドウのベースライン・セッションごとの警告済み／アナウンス済みフラグを
 // os.UserCacheDir()/monban/state.json に保存する。
 package state
 
@@ -18,6 +18,8 @@ type State struct {
 	// Windows は集計ウィンドウの状態。キーは spend.CacheKeyFor（base_url + API キーのハッシュ）。
 	Windows map[string]*Window   `json:"windows,omitempty"`
 	Warned  map[string]time.Time `json:"warned,omitempty"`
+	// Announced は禁止時間帯のアナウンス済みの記録。キーは「セッション ID|時間帯が明ける時刻」。
+	Announced map[string]time.Time `json:"announced,omitempty"`
 }
 
 // Window は monban 側の集計ウィンドウ（budget.window_reset）の状態。

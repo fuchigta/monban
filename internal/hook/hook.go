@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/fuchigta/monban/internal/config"
@@ -144,6 +145,7 @@ func (p *Pre) logf(format string, args ...any) {
 // Post は PostToolUse フック。注入する additionalContext を返す（空なら注入しない）。
 type Post struct {
 	Config *config.Config
+	// Source は nil なら予算のアナウンスをしない。
 	Source spend.Source
 	Store  state.Store
 	Now    func() time.Time
@@ -153,8 +155,22 @@ type Post struct {
 // warnedRetention より古い警告済みフラグは掃除する。
 const warnedRetention = 7 * 24 * time.Hour
 
-// Run はソフトリミット到達を判定し、セッションごとに一度だけ警告文を返す。
+// Run は予算と禁止時間帯のアナウンスを返す（無ければ空）。どちらもセッションごとに一度だけ:
+//   - 予算: ソフトリミット到達で警告する。spend がソフト閾値を下回ると警告済みフラグを消し、再到達でまた警告する。
+//   - 禁止時間帯: 開始が notify.window_lead_minutes 以内に迫ったとき、または時間帯に入ったときに知らせる。
+//     同じ時間帯（明ける時刻が同じ）については、予告と突入を合わせて一度だけ。
 func (p *Post) Run(ctx context.Context, sessionID string) string {
+	var notes []string
+	if s := p.budgetNotice(ctx, sessionID); s != "" {
+		notes = append(notes, s)
+	}
+	if s := p.windowNotice(sessionID); s != "" {
+		notes = append(notes, s)
+	}
+	return strings.Join(notes, "\n\n")
+}
+
+func (p *Post) budgetNotice(ctx context.Context, sessionID string) string {
 	if p.Source == nil {
 		return ""
 	}
@@ -174,15 +190,7 @@ func (p *Post) Run(ctx context.Context, sessionID string) string {
 	switch {
 	case over && !warned:
 		_ = p.Store.Update(func(s *state.State) {
-			if s.Warned == nil {
-				s.Warned = map[string]time.Time{}
-			}
-			for k, t := range s.Warned {
-				if now.Sub(t) > warnedRetention {
-					delete(s.Warned, k)
-				}
-			}
-			s.Warned[sessionID] = now
+			s.Warned = markSeen(s.Warned, sessionID, now)
 		})
 		return guard.SoftWarning(info, th, now)
 	case !over && warned:
@@ -191,6 +199,56 @@ func (p *Post) Run(ctx context.Context, sessionID string) string {
 		})
 	}
 	return ""
+}
+
+// windowNotice は禁止時間帯が迫っている・入ったことを、時間帯ごと・セッションごとに一度だけ知らせる。
+func (p *Post) windowNotice(sessionID string) string {
+	if p.Config.Notify.WindowLeadMinutes == 0 {
+		return ""
+	}
+	now := p.Now()
+	w := assessWindow(p.Config, now)
+	var text string
+	var resume *time.Time
+	if w.status == WindowActive {
+		resume = w.until
+		text = guard.WindowActiveNotice(resume, w.deny, now)
+	} else if w.status == WindowSoon {
+		resume = w.nextEnd
+		text = guard.WindowSoonNotice(*w.nextStart, resume, w.deny, now)
+	} else {
+		return ""
+	}
+	// 同じ時間帯は「明ける時刻」で識別する。予告の時点で求めた明ける時刻と、入ってから求めた明ける時刻は同じになる。
+	key := sessionID + "|" + resumeKey(resume)
+	if _, seen := p.Store.Load().Announced[key]; seen {
+		return ""
+	}
+	_ = p.Store.Update(func(s *state.State) {
+		s.Announced = markSeen(s.Announced, key, now)
+	})
+	return text
+}
+
+func resumeKey(t *time.Time) string {
+	if t == nil {
+		return "none"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// markSeen は m[key] = now を記録し、warnedRetention より古い記録を掃除する。
+func markSeen(m map[string]time.Time, key string, now time.Time) map[string]time.Time {
+	if m == nil {
+		m = map[string]time.Time{}
+	}
+	for k, t := range m {
+		if now.Sub(t) > warnedRetention {
+			delete(m, k)
+		}
+	}
+	m[key] = now
+	return m
 }
 
 type preOutput struct {
