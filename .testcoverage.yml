@@ -11,14 +11,15 @@
 #   下がった場合に限り、テストの届く区間が変更前と同一だと coverprofile で確かめたうえで、
 #   基準値を新しい実測値の整数部に下げてよい
 #
-# 実測（2026-12-19、go1.23.0。go.mod の go 1.23 から決まる版。go1.23.12 でも同値で、
-# 5 回測って揺れなし）:
-#   internal/cli       84.7%  -> 84
-#   internal/config    97.8%  -> 97
-#   internal/guard     97.2%  -> 97
-#   internal/hook      92.1%  -> 92
+# 実測（2026-12-22、go1.23.0。go.mod の go 1.23 から決まる版。5 回測って揺れなし）。
+# status --json・skills・禁止時間帯のアナウンスを足したときに測り直し、上がった分を引き上げた:
+#   internal/cli       88.7%  -> 88（84 から引き上げ）
+#   internal/config    98.0%  -> 98（97 から引き上げ）
+#   internal/guard     98.1%  -> 98（97 から引き上げ）
+#   internal/hook      96.4%  -> 96（92 から引き上げ）
 #   internal/litellm   90.6%  -> 90
 #   internal/settings  88.9%  -> 88
+#   internal/skills    91.3%  -> 91（新規）
 #   internal/spend     96.9%  -> 96
 #   internal/state     81.1%  -> 81
 #   cmd/monban          0.0%  （除外。下記）
@@ -40,17 +41,19 @@ exclude:
 
 override:
   - path: ^internal/cli$
-    threshold: 84
+    threshold: 88
   - path: ^internal/config$
-    threshold: 97
+    threshold: 98
   - path: ^internal/guard$
-    threshold: 97
+    threshold: 98
   - path: ^internal/hook$
-    threshold: 92
+    threshold: 96
   - path: ^internal/litellm$
     threshold: 90
   - path: ^internal/settings$
     threshold: 88
+  - path: ^internal/skills$
+    threshold: 91
   - path: ^internal/spend$
     threshold: 96
   - path: ^internal/state$

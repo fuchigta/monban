@@ -34,6 +34,7 @@ targets=(
   internal/hook
   internal/litellm
   internal/settings
+  internal/skills
   internal/spend
   internal/state
 )
@@ -54,21 +55,30 @@ targets=(
 #   合計 KILLED 312 / LIVED 3 / NOT COVERED 14 / TIMED OUT 1、一括の --all は約 3 分 40 秒
 #   TIMED OUT の 1 件は guard.go:51 のループ変数 back++ → back-- による無限ループで、検出できている
 #
+# 再計測（2026-12-22、gremlins v0.6.0・Go 1.27.1、--all。internal/skills を対象に足し、status --json・
+# 禁止時間帯のアナウンスを入れた後）:
+#   合計 KILLED 465 / LIVED 4 / NOT COVERED 12 / TIMED OUT 3、一括の --all は約 7 分
+#   TIMED OUT の増えた 2 件は guard.go の NextWindowStart のループ変数 off++ → off-- と d+off → d-off による
+#   無限ループで、検出できている
+#
 # 生き残りはすべて、テストを足しても殺せないもの。内訳（行番号は計測時点）:
-# - NOT COVERED 14: gremlins がカバレッジを取れない位置にあり、テストの有無に関係なく残る
+# - NOT COVERED 12: gremlins がカバレッジを取れない位置にあり、テストの有無に関係なく残る
 #   - パッケージレベルの const の算術 11（hook.go の WindowPollInterval / BudgetPollInterval /
 #     BudgetResetMargin / DefaultMaxWait / warnedRetention、cli.go の *HTTPTimeout 3 つ）。
 #     const はカバレッジの計測対象外
-#   - タグ無し switch の case 式 3（hook/status.go:36 の 2 つ、cli.go:353）。Go のカバレッジ
-#     ブロックは case 式の行を含まない
-# - 等価ミュータント LIVED 3:
+#   - タグ無し switch の case 式 1（cli.go の check）。Go のカバレッジブロックは case 式の行を含まない。
+#     hook/status.go にあった 2 つは if に書き換えて無くなった。新しいコードでは、const の算術と
+#     タグ無し switch の case 式を避ける
+# - 等価ミュータント LIVED 4:
+#   - skills.go の pruneEmptyDirs の並べ替え `depth(list[i]) > depth(list[j])` → `>=`: 同じ深さの
+#     ディレクトリは互いに親子でないので、消す順が入れ替わっても結果は同じ
 #   - guard.go:117 `untilReset < interval` → `<=`: 等しいときはどちらも同じ値を返す
 #   - spend.go:51 `c.TTL > 0` → `>= 0`: TTL 0 では内側の `age < c.TTL` が常に偽でキャッシュを使わない
 #   - settings.go:39 `runtime.GOOS == "windows"` の反転: Linux（CI）では filepath.ToSlash が
 #     恒等変換なので結果が変わらない
 # gremlins の除外はファイル単位と変異の種類単位しかなく、どちらも検出力ごと落とすため使わない。
 # 差分実行では、差分に乗った行のミュータントだけが数えられる。
-max_surviving=17
+max_surviving=16
 
 if [ $# -ne 1 ]; then
   echo "使い方: bash scripts/mutation.sh <比較元の ref> | --all" >&2

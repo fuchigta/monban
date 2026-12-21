@@ -373,3 +373,15 @@ func TestStaleManifestIsRewritten(t *testing.T) {
 		t.Errorf("plan = %+v", p)
 	}
 }
+
+func TestRemoveFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := removeFile(filepath.Join(dir, "missing")); err != nil {
+		t.Errorf("missing file: %v", err)
+	}
+	full := filepath.Join(dir, "full")
+	_ = os.MkdirAll(filepath.Join(full, "x"), 0o755)
+	if err := removeFile(full); err == nil {
+		t.Error("removing a non-empty directory should report the error")
+	}
+}

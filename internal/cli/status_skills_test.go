@@ -171,7 +171,7 @@ func TestSkillsLifecycle(t *testing.T) {
 
 	// uninstall はユーザーのファイルを残す。
 	_ = os.WriteFile(filepath.Join(home, "beta", "notes.md"), []byte("mine\n"), 0o644)
-	if code := runSkills(t, te, "uninstall"); code != 0 || !strings.Contains(te.stdout.String(), "残しています: [notes.md]") {
+	if code := runSkills(t, te, "uninstall"); code != 0 || !strings.Contains(te.stdout.String(), "残しています: [notes.md]") || strings.Count(te.stdout.String(), "残しています") != 1 {
 		t.Errorf("uninstall: exit %d, %s", code, te.stdout)
 	}
 	if _, err := os.Stat(filepath.Join(home, "alpha")); err == nil {

@@ -192,7 +192,7 @@ func windowEffect(deny bool) string {
 	return "ツール実行は明けるまで待たされます"
 }
 
-// resumeText は禁止時間帯が明ける時刻を表示用にする。8 日以内に明けなければ nil。
+// resumeText は禁止時間帯が明ける時刻を表示用にする。resume が nil なら 8 日以内に明けない旨を返す。
 func resumeText(resume *time.Time, now time.Time) string {
 	if resume == nil {
 		return "8 日以内には明けません"
