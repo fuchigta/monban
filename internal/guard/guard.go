@@ -172,8 +172,45 @@ func SoftWarning(info litellm.KeyInfo, t Thresholds, now time.Time) string {
 	if t.HasHard {
 		limit = FormatUSD(t.Hard)
 	}
-	return fmt.Sprintf("[monban] 予算のソフトリミットに達しました（spend %s%s / 上限 %s、ソフト閾値 %s）。新しい作業は始めず、締めに入ってください。現在の作業を区切りのよいところでまとめ、変更内容と残作業を要約して終了してください。",
-		FormatUSD(info.Spend), windowNote(info, now), limit, FormatUSD(t.Soft))
+	return fmt.Sprintf("[monban] 予算のソフトリミットに達しました（spend %s%s / 上限 %s、ソフト閾値 %s、リセット予定 %s）。新しい作業は始めず、締めに入ってください。現在の作業を区切りのよいところでまとめ、変更内容と残作業を要約して終了してください。続きがある場合は monban status --json の resume_at を読み、その時刻に再開を予約してから止まってください。",
+		FormatUSD(info.Spend), windowNote(info, now), limit, FormatUSD(t.Soft), resetText(info, now))
+}
+
+// resetText は予算のリセット予定を表示用にする。無ければ "未設定"。
+func resetText(info litellm.KeyInfo, now time.Time) string {
+	if r := ResetAt(info); r != nil {
+		return FormatClock(*r, now)
+	}
+	return "未設定"
+}
+
+// windowEffect は禁止時間帯中のツール実行の扱いを説明する。
+func windowEffect(deny bool) string {
+	if deny {
+		return "ツール実行は拒否されます"
+	}
+	return "ツール実行は明けるまで待たされます"
+}
+
+// resumeText は禁止時間帯が明ける時刻を表示用にする。resume が nil なら 8 日以内に明けない旨を返す。
+func resumeText(resume *time.Time, now time.Time) string {
+	if resume == nil {
+		return "8 日以内には明けません"
+	}
+	return FormatClock(*resume, now) + " に明けます"
+}
+
+// WindowSoonNotice は禁止時間帯が迫っているときに PostToolUse で注入する文面。
+// resume は時間帯が明ける時刻（連続した時間帯は最後の終了時刻）。8 日以内に明けなければ nil。
+func WindowSoonNotice(start time.Time, resume *time.Time, deny bool, now time.Time) string {
+	return fmt.Sprintf("[monban] %s から禁止時間帯に入り、%s（%s）。それまでに区切りのよいところで作業をまとめてコミットし、明ける時刻に再開を予約してから止まってください。大きな作業はこの時点から始めないでください。詳細は monban status --json で確認できます。",
+		FormatClock(start, now), windowEffect(deny), resumeText(resume, now))
+}
+
+// WindowActiveNotice は禁止時間帯に入ったときに PostToolUse で注入する文面。
+func WindowActiveNotice(resume *time.Time, deny bool, now time.Time) string {
+	return fmt.Sprintf("[monban] 現在は禁止時間帯で、%s（%s）。新しい作業は始めず、変更をコミットして残作業を要約し、明ける時刻に再開を予約してから止まってください。詳細は monban status --json で確認できます。",
+		windowEffect(deny), resumeText(resume, now))
 }
 
 // windowNote は集計ウィンドウがあれば「（01/02 00:00 からの集計）」のような注記を返す。
@@ -182,4 +219,44 @@ func windowNote(info litellm.KeyInfo, now time.Time) string {
 		return ""
 	}
 	return "（" + FormatClock(info.Window.Start, now) + " からの集計）"
+}
+
+// ResumeAt は from 以降で禁止時間帯から抜ける最初の時刻を返す。from が時間帯の外ならそのまま from。
+// 時間帯が隙間なく続く（終了と同時に次が始まる・重なる）場合は、連続した時間帯をすべてたどった終了時刻になる。
+// from から 8 日以内に抜けられなければ ok = false。時間帯は曜日ごとに毎週繰り返すので、7 日以上
+// 隙間なく続く連なりは全曜日を覆って終わらない。有限の連なりは 7 日未満なので、8 日で打ち切れば足りる。
+func ResumeAt(windows []config.Window, from time.Time) (t time.Time, ok bool) {
+	limit := from.AddDate(0, 0, 8)
+	t = from
+	for t.Before(limit) {
+		ws := CheckWindows(windows, t)
+		if !ws.Active {
+			return t, true
+		}
+		t = ws.Until
+	}
+	return time.Time{}, false
+}
+
+// NextWindowStart は after より後（after を含まない）、limit 以前（limit を含む）に始まる
+// 禁止時間帯の出現のうち、最も早い開始時刻を返す。無ければ ok = false。
+func NextWindowStart(windows []config.Window, after, limit time.Time) (start time.Time, ok bool) {
+	y, m, d := after.Date()
+	loc := after.Location()
+	for off := 0; !ok; off++ {
+		day := time.Date(y, m, d+off, 0, 0, 0, 0, loc)
+		if day.After(limit) {
+			break
+		}
+		for _, w := range windows {
+			s := time.Date(y, m, d+off, 0, w.StartMin, 0, 0, loc)
+			if !w.DaySet[day.Weekday()] || !s.After(after) || s.After(limit) {
+				continue
+			}
+			if !ok || s.Before(start) {
+				start, ok = s, true
+			}
+		}
+	}
+	return start, ok
 }

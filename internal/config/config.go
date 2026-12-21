@@ -29,6 +29,7 @@ type Config struct {
 	Budget  Budget   `toml:"budget"`
 	Windows []Window `toml:"windows"`
 	Guard   Guard    `toml:"guard"`
+	Notify  Notify   `toml:"notify"`
 }
 
 // LiteLLM は LiteLLM プロキシへの接続設定。
@@ -82,6 +83,27 @@ type Guard struct {
 	RequireEnv string `toml:"require_env"`
 }
 
+// Notify は PostToolUse フックのアナウンスの設定。
+type Notify struct {
+	// WindowLeadMinutes は禁止時間帯の開始の何分前から「停止が迫っている」と知らせるか。0 なら知らせない。
+	WindowLeadMinutes int `toml:"window_lead_minutes"`
+}
+
+// MaxWindowLeadMinutes は notify.window_lead_minutes の上限（24 時間）。
+const MaxWindowLeadMinutes = 1440
+
+// WindowLead は禁止時間帯の予告を始める開始前の長さ。0 なら予告しない。
+func (n Notify) WindowLead() time.Duration {
+	return time.Duration(n.WindowLeadMinutes) * time.Minute
+}
+
+func (n Notify) validate() error {
+	if n.WindowLeadMinutes < 0 || n.WindowLeadMinutes > MaxWindowLeadMinutes {
+		return fmt.Errorf("notify.window_lead_minutes must be 0..%d: %d", MaxWindowLeadMinutes, n.WindowLeadMinutes)
+	}
+	return nil
+}
+
 // BudgetEnabled は予算チェックを行う設定か（base_url が設定されているか）。
 func (c *Config) BudgetEnabled() bool { return c.LiteLLM.BaseURL != "" }
 
@@ -96,6 +118,7 @@ func Default() Config {
 			FailMode:        FailOpen,
 			CacheTTLSeconds: 60,
 		},
+		Notify: Notify{WindowLeadMinutes: 30},
 	}
 }
 
@@ -191,6 +214,10 @@ func (c *Config) validate() error {
 		b.WindowResetMin = m
 	}
 
+	if err := c.Notify.validate(); err != nil {
+		errs = append(errs, err)
+	}
+
 	for i := range c.Windows {
 		if err := c.Windows[i].prepare(); err != nil {
 			errs = append(errs, fmt.Errorf("windows[%d]: %w", i, err))
@@ -284,6 +311,10 @@ cache_ttl_seconds = 60
 
 [guard]
 # require_env = "MONBAN_GUARD"  # 設定時、その環境変数が "1" のセッションだけ有効
+
+[notify]
+# 禁止時間帯の開始の何分前から PostToolUse で「停止が迫っている」と知らせるか（0 で知らせない）
+window_lead_minutes = 30
 `
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }

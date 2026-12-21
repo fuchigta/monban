@@ -11,8 +11,12 @@ import (
 	"github.com/fuchigta/monban/internal/litellm"
 )
 
-// StatusInput は statusline 1 行を組み立てるための材料。
+// StatusInput は statusline 1 行と monban status --json を組み立てるための材料。
 type StatusInput struct {
+	// ConfigPath は設定ファイルのパス（決められなければ空）。
+	ConfigPath string
+	// ConfigErr は設定を読めなかった理由（config.ErrNotFound を含む）。nil なら Config は読み込み済み。
+	ConfigErr   error
 	Config      *config.Config
 	Bypassed    bool
 	GuardActive bool
@@ -22,7 +26,7 @@ type StatusInput struct {
 	Now      time.Time
 }
 
-// FormatStatus は statusline の 1 行を返す。例: "monban $3.20/$10.00 32%"。
+// FormatStatus は statusline の 1 行を返す。例: "monban $3.20/$10.00 32%"。in.Config は読み込み済みであること。
 func FormatStatus(in StatusInput) string {
 	if in.Bypassed {
 		return "monban OFF"
@@ -31,31 +35,40 @@ func FormatStatus(in StatusInput) string {
 		return "monban idle"
 	}
 	parts := []string{"monban"}
-	if in.Config.BudgetEnabled() {
-		switch {
-		case in.FetchErr != nil || in.Info == nil:
-			parts = append(parts, "$?")
-		default:
-			th := guard.ComputeThresholds(in.Config.Budget, *in.Info)
-			if th.HasHard {
-				pct := 0.0
-				if th.Hard > 0 {
-					pct = math.Floor(in.Info.Spend / th.Hard * 100)
-				}
-				parts = append(parts, fmt.Sprintf("%s/%s %d%%", guard.FormatUSD(in.Info.Spend), guard.FormatUSD(th.Hard), int(pct)))
-			} else {
-				parts = append(parts, guard.FormatUSD(in.Info.Spend))
-			}
-			switch {
-			case th.OverHard(in.Info.Spend):
-				parts = append(parts, "⛔")
-			case th.OverSoft(in.Info.Spend):
-				parts = append(parts, "⚠")
-			}
-		}
+	b := assessBudget(in.Config, in.Info, in.FetchErr)
+	if b.enabled {
+		parts = append(parts, budgetParts(b)...)
 	}
-	if ws := guard.CheckWindows(in.Config.Windows, in.Now); ws.Active {
-		parts = append(parts, "⏸ until "+guard.FormatClock(ws.Until, in.Now))
+	w := assessWindow(in.Config, in.Now)
+	if w.status == WindowActive {
+		until := "?"
+		if w.until != nil {
+			until = guard.FormatClock(*w.until, in.Now)
+		}
+		parts = append(parts, "⏸ until "+until)
 	}
 	return strings.Join(parts, " ")
+}
+
+// budgetParts は statusline の予算部分（"$3.20/$10.00 32%" と ⚠ / ⛔）。
+func budgetParts(b budgetView) []string {
+	if b.err != nil || b.info == nil {
+		return []string{"$?"}
+	}
+	var parts []string
+	if b.th.HasHard {
+		pct := 0.0
+		if b.th.Hard > 0 {
+			pct = math.Floor(b.info.Spend / b.th.Hard * 100)
+		}
+		parts = append(parts, fmt.Sprintf("%s/%s %d%%", guard.FormatUSD(b.info.Spend), guard.FormatUSD(b.th.Hard), int(pct)))
+	} else {
+		parts = append(parts, guard.FormatUSD(b.info.Spend))
+	}
+	if st := b.status(); st == BudgetExhausted {
+		parts = append(parts, "⛔")
+	} else if st == BudgetNear {
+		parts = append(parts, "⚠")
+	}
+	return parts
 }

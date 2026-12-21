@@ -3,6 +3,7 @@ package hook
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/fuchigta/monban/internal/litellm"
 )
@@ -54,5 +55,13 @@ func TestFormatStatusZeroHard(t *testing.T) {
 	got := FormatStatus(StatusInput{Config: cfg, GuardActive: true, Info: &litellm.KeyInfo{Spend: 1}})
 	if want := "monban $1.00/$0.00 0% ⛔"; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestFormatStatusChainedWindowUntil(t *testing.T) {
+	cfg := mustConfig(t, weekdayWindows)
+	got := FormatStatus(StatusInput{Config: cfg, GuardActive: true, Now: time.Date(2026, 12, 7, 18, 30, 0, 0, time.UTC)})
+	if got != "monban ⏸ until 22:00" {
+		t.Errorf("statusline = %q, want the end of the adjacent windows", got)
 	}
 }
