@@ -52,7 +52,7 @@ func (s *fakeSource) Get(_ context.Context, fresh bool) (litellm.KeyInfo, error)
 	return s.info, s.err
 }
 
-func mustConfig(t *testing.T, toml string) *config.Config {
+func mustConfig(t testing.TB, toml string) *config.Config {
 	t.Helper()
 	cfg, err := config.Parse(toml)
 	if err != nil {

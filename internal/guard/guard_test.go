@@ -10,7 +10,7 @@ import (
 	"github.com/fuchigta/monban/internal/litellm"
 )
 
-func mustWindows(t *testing.T, toml string) []config.Window {
+func mustWindows(t testing.TB, toml string) []config.Window {
 	t.Helper()
 	cfg, err := config.Parse(toml)
 	if err != nil {
