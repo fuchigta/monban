@@ -16,7 +16,7 @@ import (
 )
 
 // newWindowPost は予算チェックなしの Post を返す。now を書き換えると時計が進む。
-func newWindowPost(t *testing.T, cfg *config.Config, now *time.Time) *Post {
+func newWindowPost(t testing.TB, cfg *config.Config, now *time.Time) *Post {
 	t.Helper()
 	return &Post{
 		Config: cfg,

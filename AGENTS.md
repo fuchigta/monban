@@ -8,6 +8,7 @@ Claude Code のフックとして動く Go のシングルバイナリです。�
 - 静的検査とテスト: `go vet ./...` と `go test ./...`
 - カバレッジの下限: `bash scripts/coverage.sh`
 - ミューテーション: `bash scripts/mutation.sh origin/main`（main との差分だけを試す）
+- ベンチマークの上限: `bash scripts/bench.sh`
 - 重複の検査: `npx --yes jscpd@5.4.3 --no-tips --no-colors .`
 
 `go.mod` の `go 1.23` は動作を保証する最低バージョンです。CI は 1.23 と stable の両方で、Linux と Windows でテストするので、1.23 に無い標準ライブラリの API は使えません。
@@ -26,7 +27,8 @@ Claude Code のフックとして動く Go のシングルバイナリです。�
 - カバレッジの数え方は Go の版で変わるので、`go test -cover` の値ではなく `scripts/coverage.sh` の値で比べる。下限は `.testcoverage.yml`。
 - ミューテーションの上限と、生き残りの内訳は `scripts/mutation.sh` にある。上限は上げず、テストを足すか、等価ミュータントが出ない書き方にする。
 - 複雑度（cccc）は `cccc.toml`、重複（jscpd）は `.jscpd.json` と `.github/workflows/jscpd.yml`。重複の閾値は行の重複率と比べられ、超えたときだけ落ちる。手元で `--ignore` を渡すと設定の ignore が置き換わり、値がずれる。
-- これらの値はラチェット。改善したら同じ PR で、複雑度・重複・生き残りの上限は下げ、カバレッジの下限は上げる。
+- フックの判定パスの性能（allocs/op と ns/op）の上限は `scripts/bench.sh`。ベンチマークを足したら、そこに上限の行も足す。
+- これらの値はラチェット。改善したら同じ PR で、複雑度・重複・生き残り・ベンチマークの上限は下げ、カバレッジの下限は上げる。
 - 開発用ツールは本体の `go.mod` に入れず、`tools/<ツール名>/go.mod` で版を固定して `bash scripts/tool.sh <ツール名>` で実行する。
 
 ## コミット

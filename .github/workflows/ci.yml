@@ -40,3 +40,17 @@ jobs:
       # パッケージごとの基準値と根拠は .testcoverage.yml にある。下回ったら不合格にする。
       - name: coverage
         run: bash scripts/coverage.sh
+
+  bench:
+    name: bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # 計測はノイズが大きいので、test ジョブのような OS・Go の版の組み合わせにはしない。
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      # ベンチマークごとの上限と根拠は scripts/bench.sh にある。超えたら不合格にする。
+      - name: bench
+        run: bash scripts/bench.sh
