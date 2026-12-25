@@ -494,3 +494,61 @@ func TestInstallFileWriteError(t *testing.T) {
 		t.Error("InstallFile should fail when the settings file cannot be written")
 	}
 }
+
+// パスに monban を含まないバイナリは、今動いているバイナリとファイル名が同じなら自分のものとみなす。
+func TestIsMonbanBinary(t *testing.T) {
+	for _, tt := range []struct {
+		path, exe string
+		want      bool
+	}{
+		{"/old/monban", "/opt/gate", true},
+		{"/opt/gate", "/opt/gate", true},
+		{"/old/gate", "/opt/gate", true},
+		{"/old/GATE", "/opt/gate", true},
+		{"/opt/other", "/opt/gate", false},
+		{"/opt/gate2", "/opt/gate", false},
+		{"", "", false},
+		{"", "/opt/gate", false},
+	} {
+		if got := isMonbanBinary(tt.path, tt.exe); got != tt.want {
+			t.Errorf("isMonbanBinary(%q, %q) = %v, want %v", tt.path, tt.exe, got, tt.want)
+		}
+	}
+}
+
+func TestIsMonbanStatusCommand(t *testing.T) {
+	for _, tt := range []struct {
+		cmd  string
+		want bool
+	}{
+		{"/old/monban statusline", true},
+		{"/opt/gate statusline", true},
+		{`"/my tools/gate" statusline`, true},
+		{"/opt/gate status", false},
+		{"/opt/gate", false},
+		{"/opt/other statusline", false},
+		{"/opt/monban check", false},
+	} {
+		if got := isMonbanStatusCommand(tt.cmd, "/opt/gate"); got != tt.want {
+			t.Errorf("isMonbanStatusCommand(%q) = %v, want %v", tt.cmd, got, tt.want)
+		}
+	}
+}
+
+// 名前の違うバイナリに置き換えても、同じ args を取る他のツールのフックは残す。
+func TestApplyRenamedBinaryKeepsOtherTools(t *testing.T) {
+	orig := `{"hooks": {"PreToolUse": [
+  {"matcher": "*", "hooks": [{"type": "command", "command": "/opt/other", "args": ["hook", "pre"]}]},
+  {"matcher": "*", "hooks": [{"type": "command", "command": "/old/gate", "args": ["hook", "pre"]}]}
+]}}`
+	opts := installOpts()
+	opts.Exe = "/opt/gate"
+	res, err := Apply([]byte(orig), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parse(t, res.Data)
+	if len(p.Hooks["PreToolUse"]) != 2 || countCommand(p, "PreToolUse", "/opt/other") != 1 || countCommand(p, "PreToolUse", "/opt/gate") != 1 {
+		t.Errorf("PreToolUse = %+v", p.Hooks["PreToolUse"])
+	}
+}

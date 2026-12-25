@@ -441,7 +441,9 @@ func (a *App) init(args []string) int {
 	for _, w := range res.Warnings {
 		fmt.Fprintf(a.Stderr, "警告: %s\n", w)
 	}
-	if res.Changed {
+	if res.Created {
+		fmt.Fprintf(a.Stdout, "%s を新規作成しました\n", path)
+	} else if res.Changed {
 		fmt.Fprintf(a.Stdout, "%s を更新しました（変更前の内容は %s.bak）\n", path, path)
 	} else {
 		fmt.Fprintf(a.Stdout, "%s は変更不要でした\n", path)
