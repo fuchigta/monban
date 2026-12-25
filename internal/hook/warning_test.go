@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -75,5 +76,48 @@ func TestFirstAnnounce(t *testing.T) {
 	unwritable := state.Store{}
 	if !FirstAnnounce(unwritable, "s1", "config", now) || !FirstAnnounce(unwritable, "s1", "config", now) {
 		t.Error("an unrecorded announcement should repeat")
+	}
+}
+
+// 記録を消すと、そのセッションのその種類だけがまた初めての扱いになる。
+func TestForgetAnnounce(t *testing.T) {
+	store := state.Store{Path: filepath.Join(t.TempDir(), "state.json")}
+	now := time.Now()
+	ForgetAnnounce(store, "s1", "config")
+	if _, err := os.Stat(store.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("nothing to forget should not write state: %v", err)
+	}
+	for _, k := range [][2]string{{"s1", "config"}, {"s1", "budget"}, {"s2", "config"}} {
+		FirstAnnounce(store, k[0], k[1], now)
+	}
+	ForgetAnnounce(store, "s1", "config")
+	if FirstAnnounce(store, "s1", "budget", now) || FirstAnnounce(store, "s2", "config", now) {
+		t.Error("other sessions and topics should stay announced")
+	}
+	if !FirstAnnounce(store, "s1", "config", now) {
+		t.Error("a forgotten announcement should be first again")
+	}
+}
+
+// BudgetOK は、予算を取得できたときだけ true にする。
+func TestPreBudgetOK(t *testing.T) {
+	const budget = "[litellm]\nbase_url = \"https://litellm.example.com\"\n[budget]\non_hard = \"deny\"\nhard_usd = 10.0\n"
+	const closedNow = "[[windows]]\nstart = \"00:00\"\nend = \"24:00\"\non_window = \"deny\"\n"
+	for _, tt := range []struct {
+		name, toml string
+		src        *fakeSource
+		want       bool
+	}{
+		{"within budget", budget, &fakeSource{info: litellm.KeyInfo{Spend: 1}}, true},
+		{"over hard limit", budget, &fakeSource{info: litellm.KeyInfo{Spend: 10}}, true},
+		{"fetch failed", budget, &fakeSource{err: errors.New("down")}, false},
+		{"not fetched", budget + closedNow, &fakeSource{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newPre(mustConfig(t, tt.toml), &fakeClock{now: monday10}, tt.src).Run(context.Background())
+			if d.BudgetOK != tt.want {
+				t.Errorf("BudgetOK = %v, want %v (%+v)", d.BudgetOK, tt.want, d)
+			}
+		})
 	}
 }

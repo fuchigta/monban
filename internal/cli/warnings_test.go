@@ -139,3 +139,56 @@ func TestHookPreFailOpenWarnsOnlyOnPersistentFailure(t *testing.T) {
 	runHook(t, te, "pre")
 	assertPreWarning(t, te.stdout, "予算の上限が効いていません")
 }
+
+// 警告の原因が直ったことを確かめたら記録を消し、同じセッションで再び起きたときにまた警告する。
+func TestHookPreWarnsAgainAfterRecovery(t *testing.T) {
+	const budget = "[budget]\non_hard = \"deny\"\n"
+	const good = "[litellm]\nbase_url = \"https://litellm.example.com\"\n" + budget
+	crossOrigin := fmt.Errorf("GET /key/info: %w", litellm.ErrCrossOrigin)
+	for _, tt := range []struct {
+		name, broken string
+		err          error
+		want         string
+	}{
+		{"config", "[budget\n", nil, "設定ファイル"},
+		{"budget", good, crossOrigin, "予算の上限が効いていません"},
+		{"plaintext key", "[litellm]\nbase_url = \"http://litellm.example.com\"\n" + budget, nil, "暗号化されずに"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			te := newBudgetEnv(t, "", litellm.KeyInfo{Spend: 1, MaxBudget: fp(10)})
+			pre := func(config string, err error) {
+				t.Helper()
+				te.writeConfig(t, config)
+				te.fetcher.err = err
+				setSession(te, "s1")
+				runHook(t, te, "pre")
+			}
+			const noCache = "cache_ttl_seconds = 0\n" // キャッシュが効くと取得の失敗が起きない
+			broken := tt.broken + noCache
+			for range 2 {
+				pre(broken, tt.err)
+				assertPreWarning(t, te.stdout, tt.want)
+				pre(broken, tt.err)
+				assertStdoutJSON(t, te.stdout, preNoDecisionJSON)
+				pre(good+noCache, nil)
+				assertStdoutJSON(t, te.stdout, preNoDecisionJSON)
+			}
+		})
+	}
+}
+
+// 一時的な取得失敗では直ったと言えないので、予算の警告の記録を消さない。
+func TestHookPreTemporaryFailureKeepsBudgetRecord(t *testing.T) {
+	te := newBudgetEnv(t, "cache_ttl_seconds = 0\n", litellm.KeyInfo{})
+	crossOrigin := fmt.Errorf("GET /key/info: %w", litellm.ErrCrossOrigin)
+	for i, err := range []error{crossOrigin, errors.New("down"), crossOrigin} {
+		te.fetcher.err = err
+		setSession(te, "s1")
+		runHook(t, te, "pre")
+		if i == 0 {
+			assertPreWarning(t, te.stdout, "予算の上限が効いていません")
+		} else {
+			assertStdoutJSON(t, te.stdout, preNoDecisionJSON)
+		}
+	}
+}

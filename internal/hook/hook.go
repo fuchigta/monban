@@ -55,6 +55,8 @@ type Decision struct {
 	Reason string
 	// Warning はユーザーに見せる警告（空なら出さない）。判定には影響しない。
 	Warning string
+	// BudgetOK は最後の予算の取得に成功したか（取得していなければ false）。
+	BudgetOK bool
 }
 
 // Allow は許可の判定。
@@ -76,7 +78,9 @@ type Pre struct {
 }
 
 // Run は禁止時間帯 → 予算の順に判定し、sleep モードでは解除まで待つ。
-func (p *Pre) Run(ctx context.Context) Decision {
+func (p *Pre) Run(ctx context.Context) (d Decision) {
+	budgetOK := false
+	defer func() { d.BudgetOK = budgetOK }()
 	start := p.Now()
 	fresh := false
 	for {
@@ -107,6 +111,7 @@ func (p *Pre) Run(ctx context.Context) Decision {
 			return Allow()
 		}
 		info, err := p.Source.Get(ctx, fresh)
+		budgetOK = err == nil
 		if err != nil {
 			return p.onSourceError(err)
 		}
@@ -252,6 +257,16 @@ func FirstAnnounce(store state.Store, sessionID, topic string, now time.Time) bo
 		s.Announced = markSeen(s.Announced, key, now)
 	})
 	return true
+}
+
+// ForgetAnnounce はセッション sessionID で topic を知らせた記録を消し、次の FirstAnnounce をまた初めてとして扱わせる。
+// 記録が無ければ state.json に書かない。
+func ForgetAnnounce(store state.Store, sessionID, topic string) {
+	key := sessionID + "|" + topic
+	if _, seen := store.Load().Announced[key]; !seen {
+		return
+	}
+	_ = store.Update(func(s *state.State) { delete(s.Announced, key) })
 }
 
 func resumeKey(t *time.Time) string {

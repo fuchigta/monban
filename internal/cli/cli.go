@@ -221,17 +221,25 @@ func (a *App) loadForHook() (*config.Config, *config.InvalidError) {
 }
 
 // preWarning は pre フックでユーザーに見せる警告。topic ごと・セッションごとに一度だけ出す。
-type preWarning struct{ topic, text string }
+type preWarning struct {
+	topic, text string
+	// resolved は警告の原因が無いと確かめられたか。true なら出した記録を消し、再び起きたときにまた警告する。
+	resolved bool
+}
 
 // firstWarnings は ws のうち、このセッションでまだ出していないものを 1 つの文面にまとめる。
+// 原因が解消したものは、出した記録を消す。
 func (a *App) firstWarnings(sessionID string, ws ...preWarning) string {
 	sp, err := a.statePath()
 	if err != nil {
 		a.debugf("state path: %v", err)
 	}
+	store := state.Store{Path: sp}
 	var texts []string
 	for _, w := range ws {
-		if w.text != "" && hook.FirstAnnounce(state.Store{Path: sp}, sessionID, w.topic, a.Now()) {
+		if w.resolved {
+			hook.ForgetAnnounce(store, sessionID, w.topic)
+		} else if w.text != "" && hook.FirstAnnounce(store, sessionID, w.topic, a.Now()) {
 			texts = append(texts, w.text)
 		}
 	}
@@ -246,7 +254,7 @@ func (a *App) invalidConfigDecision(sessionID string, invalid *config.InvalidErr
 		return hook.Deny(guard.ConfigDenyReason(cfgPath, invalid))
 	}
 	d := hook.Allow()
-	d.Warning = a.firstWarnings(sessionID, preWarning{"config", guard.ConfigWarning(cfgPath, invalid)})
+	d.Warning = a.firstWarnings(sessionID, preWarning{topic: "config", text: guard.ConfigWarning(cfgPath, invalid)})
 	return d
 }
 
@@ -283,6 +291,8 @@ func (a *App) preDecision(ctx context.Context) (d hook.Decision) {
 	if cfg == nil {
 		return hook.Allow()
 	}
+	// 待機が長引いても、その間に他のフックが出した警告の記録を消さないよう、判定の前に消す。
+	a.firstWarnings(in.SessionID, preWarning{topic: "config", resolved: true})
 	cfgPath, _ := a.configPath()
 	maxWait := a.MaxWait
 	if maxWait == 0 {
@@ -302,7 +312,9 @@ func (a *App) preDecision(ctx context.Context) (d hook.Decision) {
 	if cfg.LiteLLM.PlaintextKey() {
 		plaintext = guard.PlaintextKeyWarning
 	}
-	d.Warning = a.firstWarnings(in.SessionID, preWarning{"budget", d.Warning}, preWarning{"plaintext-key", plaintext})
+	d.Warning = a.firstWarnings(in.SessionID,
+		preWarning{topic: "budget", text: d.Warning, resolved: d.BudgetOK},
+		preWarning{topic: "plaintext-key", text: plaintext, resolved: plaintext == ""})
 	return d
 }
 
