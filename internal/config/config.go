@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -104,6 +105,17 @@ func (n Notify) validate() error {
 	return nil
 }
 
+// PlaintextKey は API キーが暗号化されずにマシンの外へ流れる設定か。
+// localhost とループバックアドレスは外に出ないので除く（net/http の環境変数によるプロキシも、この 2 つには使われない）。
+func (l LiteLLM) PlaintextKey() bool {
+	u, err := url.Parse(l.BaseURL)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	return !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback()
+}
+
 // BudgetEnabled は予算チェックを行う設定か（base_url が設定されているか）。
 func (c *Config) BudgetEnabled() bool { return c.LiteLLM.BaseURL != "" }
 
@@ -137,16 +149,21 @@ func Path(getenv func(string) string) (string, error) {
 	return filepath.Join(dir, "monban", "config.toml"), nil
 }
 
-// Load は path の設定ファイルを読み込み検証する。存在しなければ ErrNotFound。
+// Load は path の設定ファイルを読み込み検証する。存在しなければ ErrNotFound、読めない・不正なら *InvalidError。
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound
 		}
-		return nil, err
+		// 何が書いてあるか分からないので、closed とみなす。
+		return nil, &InvalidError{Err: err, Closed: true}
 	}
-	return Parse(string(data))
+	cfg, err := Parse(string(data))
+	if err != nil {
+		return nil, newInvalidError(string(data), err)
+	}
+	return cfg, nil
 }
 
 // Parse は TOML 文字列を読み込み検証する。
@@ -296,7 +313,7 @@ hard_ratio = 1.0
 # soft_usd = 8.0    # 絶対額。設定時は ratio より優先
 # hard_usd = 10.0
 on_hard = "sleep"        # sleep | deny
-fail_mode = "open"       # open | closed（LiteLLM に繋がらないとき）
+fail_mode = "open"       # open | closed（予算を確認できないとき・この設定ファイルが不正なとき）
 cache_ttl_seconds = 60
 # window_reset = "00:00"  # monban 側の日毎集計。毎日この時刻（ローカル時刻）にリセット
 #                         # LiteLLM のキーに max_budget / budget_duration を設定できないときに

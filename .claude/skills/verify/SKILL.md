@@ -42,9 +42,9 @@ monban 本体を変更するエージェント向けの手順。monban の下で
 
 | 不変条件 | 確かめ方 |
 |---|---|
-| pre フックは、止めないとき `permissionDecision` を含まない応答を返す（`"allow"` は自動承認になる） | `go test ./internal/hook ./internal/cli`。スモークの 1・4・5 で出力を見る。応答を書く経路を足したら `WriteDecision` を通っているか読む |
+| pre フックは、止めないとき `permissionDecision` を含まない応答を返す（`"allow"` は自動承認になる） | `go test ./internal/hook ./internal/cli`。スモークの 1・4・5・6 で出力を見る。応答を書く経路を足したら `WriteDecision` を通っているか読む |
 | フックは panic しても異常終了しない | `go test ./internal/cli -run Panic`。足した判定の処理が `preDecision` / `postContext` の `recover` の内側にあるか読む。別の goroutine の panic は拾えないので、判定中に goroutine を起こしていないかも見る |
-| `monban init` は自分の exec form エントリだけを触り、冪等で、変更があるときだけバックアップする | `go test ./internal/settings` と `go test ./internal/cli -run Init`。スモークの 6 |
+| `monban init` は自分の exec form エントリだけを触り、冪等で、変更があるときだけバックアップする | `go test ./internal/settings` と `go test ./internal/cli -run Init`。スモークの 7 |
 | API キーを設定ファイル・`state.json`・ログに書かない | `APIKey` / `apiKey` を `internal/` で検索し、渡し先が HTTP ヘッダーと `CacheKeyFor` のハッシュだけかを見る。エラー文やログに足した値にキーが混ざらないかも読む |
 | `monban status --json` の項目を変えたら文書と版を揃える | `internal/hook/report.go` の json タグの差分を、[status-json.md](../../../internal/skills/bundled/monban/status-json.md) と README の例に突き合わせる。意味の変更・削除なら `ReportSchemaVersion` が上がっているか見る |
 
@@ -56,7 +56,6 @@ monban 本体を変更するエージェント向けの手順。monban の下で
 - 実際の LiteLLM に接続しない。`base_url` は空にするか、ローカルのスタブだけに向ける。
 
 `MONBAN_CONFIG` だけでは足りない。`state.json` は設定ファイルと別の、ユーザーのキャッシュディレクトリに置かれる。そこで下の `m` は `HOME` と `XDG_CACHE_HOME` も一時ディレクトリに向け、親シェルの `MONBAN_OFF` と `LITELLM_API_KEY` を外す。
-バイナリの名前は `monban` を含める。`init` はコマンドのパスにこの文字列があるかで自分のエントリを見分けるので、別名では冪等にならない。
 
 リポジトリのルートで、全体を 1 つの bash で実行する（変数と関数を使い回すため）。Linux で確認した手順で、macOS と Windows では未確認。
 
@@ -96,7 +95,13 @@ for mode in open closed; do
   pre
 done
 
-echo '## 6. init: 他の設定を残し、2 回目は変更なし、--uninstall で元に戻る'
+echo '## 6. 不正な設定: closed の意図が無ければ systemMessage で警告して判定なし（2 回目は警告も無し）、closed なら deny'
+printf 'unknown_key = 1\n' >"$tmp/config.toml"
+pre; pre
+printf 'unknown_key = 1\n[budget]\nfail_mode = "closed"\n' >"$tmp/config.toml"
+pre
+
+echo '## 7. init: 他の設定を残し、2 回目は変更なし、--uninstall で元に戻る'
 s="$tmp/settings.json"
 cat >"$s" <<'JSON'
 {
@@ -120,9 +125,9 @@ rm -rf "$tmp"
 
 見るところ:
 
-- 「判定なし」は `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}` ちょうど。`permissionDecision` の文字があれば不合格。
+- 「判定なし」は `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}` ちょうど。警告があるときは前に `systemMessage` が付く。`permissionDecision` の文字があれば不合格。
 - `pre` の終了コードは deny でも 0。
-- 6 の `jq` の出力で、`other-hook` と `other-status` が残り、monban のエントリが PreToolUse と PostToolUse に 1 つずつある。
+- 7 の `jq` の出力で、`other-hook` と `other-status` が残り、monban のエントリが PreToolUse と PostToolUse に 1 つずつある。
 
 変更した挙動がこの中に無ければ、同じ `m` を使って手順を足す。予算の判定を見るときは、`/key/info` に固定の JSON を返すスタブを `127.0.0.1` に立て、キーにはダミーの文字列を渡す。
 `on_hard` / `on_window` の既定は `sleep` で、そのままだと最長で約 12 時間待つ。スモークでは `deny` にするか、`timeout` を付ける。

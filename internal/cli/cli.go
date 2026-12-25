@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/fuchigta/monban/internal/config"
@@ -159,9 +160,10 @@ func (a *App) bypassed(cfgPath string) bool {
 	return err == nil
 }
 
-func (a *App) guardActive(cfg *config.Config) bool {
-	return cfg.Guard.RequireEnv == "" || a.Getenv(cfg.Guard.RequireEnv) == "1"
-}
+func (a *App) guardActive(cfg *config.Config) bool { return a.requireEnvMet(cfg.Guard.RequireEnv) }
+
+// requireEnvMet は guard.require_env の条件を満たすか（name が空なら常に満たす）。
+func (a *App) requireEnvMet(name string) bool { return name == "" || a.Getenv(name) == "1" }
 
 // source は予算情報の取得元を作る。予算チェックが無効なら nil。
 func (a *App) source(cfg *config.Config, timeout time.Duration) spend.Source {
@@ -187,29 +189,73 @@ func (a *App) source(cfg *config.Config, timeout time.Duration) spend.Source {
 	return cached
 }
 
-// loadForHook はフック共通のガード条件を評価する。nil を返したら何もしない。
-func (a *App) loadForHook() *config.Config {
+// loadForHook はフック共通のガード条件を評価する。どちらも nil なら何もしない。
+// 設定ファイルが不正で、このセッションが対象なら *config.InvalidError を返す。
+func (a *App) loadForHook() (*config.Config, *config.InvalidError) {
 	cfgPath, err := a.configPath()
 	if err != nil {
 		a.debugf("config path: %v", err)
-		return nil
+		return nil, nil
 	}
 	if a.bypassed(cfgPath) {
 		a.debugf("bypassed")
-		return nil
+		return nil, nil
 	}
 	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		if !errors.Is(err, config.ErrNotFound) {
-			a.debugf("config %s: %v", cfgPath, err)
+	var invalid *config.InvalidError
+	if errors.As(err, &invalid) {
+		a.debugf("config %s: %v", cfgPath, err)
+		if !a.requireEnvMet(invalid.RequireEnv) {
+			return nil, nil
 		}
-		return nil
+		return nil, invalid
+	}
+	if err != nil { // config.ErrNotFound
+		return nil, nil
 	}
 	if !a.guardActive(cfg) {
 		a.debugf("guard: %s != 1; inactive", cfg.Guard.RequireEnv)
-		return nil
+		return nil, nil
 	}
-	return cfg
+	return cfg, nil
+}
+
+// preWarning は pre フックでユーザーに見せる警告。topic ごと・セッションごとに一度だけ出す。
+type preWarning struct {
+	topic, text string
+	// resolved は警告の原因が無いと確かめられたか。true なら出した記録を消し、再び起きたときにまた警告する。
+	resolved bool
+}
+
+// firstWarnings は ws のうち、このセッションでまだ出していないものを 1 つの文面にまとめる。
+// 原因が解消したものは、出した記録を消す。
+func (a *App) firstWarnings(sessionID string, ws ...preWarning) string {
+	sp, err := a.statePath()
+	if err != nil {
+		a.debugf("state path: %v", err)
+	}
+	store := state.Store{Path: sp}
+	var texts []string
+	for _, w := range ws {
+		if w.resolved {
+			hook.ForgetAnnounce(store, sessionID, w.topic)
+		} else if w.text != "" && hook.FirstAnnounce(store, sessionID, w.topic, a.Now()) {
+			texts = append(texts, w.text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+// invalidConfigDecision は設定ファイルが不正なときの判定。読み取れた fail_mode が closed 相当なら止め、
+// そうでなければ警告して通す。
+func (a *App) invalidConfigDecision(sessionID string, invalid *config.InvalidError) hook.Decision {
+	cfgPath, _ := a.configPath()
+	if invalid.Closed {
+		return hook.Deny(guard.ConfigDenyReason(cfgPath, invalid))
+	}
+	d := hook.Allow()
+	d.Warning = a.firstWarnings(sessionID, preWarning{topic: "config", text: guard.ConfigWarning(cfgPath, invalid)})
+	return d
 }
 
 // hookPre は PreToolUse フック。どの経路でも stdout には正式形の JSON を 1 つだけ書き、exit 0 で返す。
@@ -234,13 +280,19 @@ func (a *App) preDecision(ctx context.Context) (d hook.Decision) {
 			}
 		}
 	}()
-	if _, err := hook.ReadInput(a.Stdin); err != nil {
+	in, err := hook.ReadInput(a.Stdin)
+	if err != nil {
 		a.debugf("hook input: %v", err)
 	}
-	cfg = a.loadForHook()
+	cfg, invalid := a.loadForHook()
+	if invalid != nil {
+		return a.invalidConfigDecision(in.SessionID, invalid)
+	}
 	if cfg == nil {
 		return hook.Allow()
 	}
+	// 待機が長引いても、その間に他のフックが出した警告の記録を消さないよう、判定の前に消す。
+	a.firstWarnings(in.SessionID, preWarning{topic: "config", resolved: true})
 	cfgPath, _ := a.configPath()
 	maxWait := a.MaxWait
 	if maxWait == 0 {
@@ -255,7 +307,15 @@ func (a *App) preDecision(ctx context.Context) (d hook.Decision) {
 		MaxWait:  maxWait,
 		Logf:     a.debugf,
 	}
-	return p.Run(ctx)
+	d = p.Run(ctx)
+	plaintext := ""
+	if cfg.LiteLLM.PlaintextKey() {
+		plaintext = guard.PlaintextKeyWarning
+	}
+	d.Warning = a.firstWarnings(in.SessionID,
+		preWarning{topic: "budget", text: d.Warning, resolved: d.BudgetOK},
+		preWarning{topic: "plaintext-key", text: plaintext, resolved: plaintext == ""})
+	return d
 }
 
 // hookPost は PostToolUse フック。どの経路でも stdout には正式形の JSON を 1 つだけ書き、exit 0 で返す。
@@ -278,7 +338,7 @@ func (a *App) postContext(ctx context.Context) (text string) {
 	if err != nil {
 		a.debugf("hook input: %v", err)
 	}
-	cfg := a.loadForHook()
+	cfg, _ := a.loadForHook() // 設定が不正なことは pre フックが知らせる
 	if cfg == nil {
 		return ""
 	}
@@ -441,7 +501,9 @@ func (a *App) init(args []string) int {
 	for _, w := range res.Warnings {
 		fmt.Fprintf(a.Stderr, "警告: %s\n", w)
 	}
-	if res.Changed {
+	if res.Created {
+		fmt.Fprintf(a.Stdout, "%s を新規作成しました\n", path)
+	} else if res.Changed {
 		fmt.Fprintf(a.Stdout, "%s を更新しました（変更前の内容は %s.bak）\n", path, path)
 	} else {
 		fmt.Fprintf(a.Stdout, "%s は変更不要でした\n", path)
@@ -479,6 +541,15 @@ func (a *App) init(args []string) int {
 	return 0
 }
 
+// invalidConfigEffect は設定ファイルが不正なときに pre フックがどう動くかの説明。
+func (a *App) invalidConfigEffect(err error) string {
+	var invalid *config.InvalidError
+	if errors.As(err, &invalid) && invalid.Closed {
+		return "fail_mode=closed とみなし、フックはツール実行を拒否します"
+	}
+	return "fail_mode=open とみなし、フックは警告だけで止めません（予算も禁止時間帯も効きません）"
+}
+
 func (a *App) check(ctx context.Context) int {
 	out := a.Stdout
 	fmt.Fprintf(out, "monban %s\n", a.Version)
@@ -495,6 +566,7 @@ func (a *App) check(ctx context.Context) int {
 	}
 	if err != nil {
 		fmt.Fprintf(out, "  設定が不正です: %v\n", err)
+		fmt.Fprintf(out, "  → %s\n", a.invalidConfigEffect(err))
 		return 1
 	}
 	fmt.Fprintln(out, "  OK")
@@ -546,6 +618,9 @@ func (a *App) check(ctx context.Context) int {
 	}
 	fmt.Fprintf(out, "予算: base_url=%s on_hard=%s fail_mode=%s cache_ttl=%ds\n",
 		cfg.LiteLLM.BaseURL, cfg.Budget.OnHard, cfg.Budget.FailMode, cfg.Budget.CacheTTLSeconds)
+	if cfg.LiteLLM.PlaintextKey() {
+		fmt.Fprintf(out, "  警告: %s\n", guard.PlaintextKeyWarning)
+	}
 	if cfg.Budget.HasWindow() {
 		fmt.Fprintf(out, "  集計ウィンドウ: 毎日 %s（ローカル時刻）にリセット\n", cfg.Budget.WindowReset)
 	}
@@ -556,7 +631,7 @@ func (a *App) check(ctx context.Context) int {
 	}
 	info, err := a.source(cfg, checkHTTPTimeout).Get(ctx, true)
 	if err != nil {
-		fmt.Fprintf(out, "  spend の取得に失敗: %v\n", err)
+		fmt.Fprintf(out, "  予算を確認できません: %v\n", err)
 		if guard.AllowOnFetchError(cfg.Budget) {
 			fmt.Fprintln(out, "  → fail_mode=open: フックは許可します")
 		} else {

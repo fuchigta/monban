@@ -5,12 +5,14 @@ package hook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"time"
 
 	"github.com/fuchigta/monban/internal/config"
 	"github.com/fuchigta/monban/internal/guard"
+	"github.com/fuchigta/monban/internal/litellm"
 	"github.com/fuchigta/monban/internal/spend"
 	"github.com/fuchigta/monban/internal/state"
 )
@@ -51,6 +53,10 @@ func ReadInput(r io.Reader) (Input, error) {
 type Decision struct {
 	Allow  bool
 	Reason string
+	// Warning はユーザーに見せる警告（空なら出さない）。判定には影響しない。
+	Warning string
+	// BudgetOK は最後の予算の取得に成功したか（取得していなければ false）。
+	BudgetOK bool
 }
 
 // Allow は許可の判定。
@@ -72,7 +78,9 @@ type Pre struct {
 }
 
 // Run は禁止時間帯 → 予算の順に判定し、sleep モードでは解除まで待つ。
-func (p *Pre) Run(ctx context.Context) Decision {
+func (p *Pre) Run(ctx context.Context) (d Decision) {
+	budgetOK := false
+	defer func() { d.BudgetOK = budgetOK }()
 	start := p.Now()
 	fresh := false
 	for {
@@ -103,12 +111,9 @@ func (p *Pre) Run(ctx context.Context) Decision {
 			return Allow()
 		}
 		info, err := p.Source.Get(ctx, fresh)
+		budgetOK = err == nil
 		if err != nil {
-			if guard.AllowOnFetchError(p.Config.Budget) {
-				p.logf("fetch failed (fail_mode=open): %v", err)
-				return Allow()
-			}
-			return Deny(guard.FetchFailedReason(err))
+			return p.onSourceError(err)
 		}
 		th := guard.ComputeThresholds(p.Config.Budget, info)
 		if !th.OverHard(info.Spend) {
@@ -127,6 +132,21 @@ func (p *Pre) Run(ctx context.Context) Decision {
 		}
 		fresh = true
 	}
+}
+
+// onSourceError は予算を確認できないときの判定（fail_mode に従う）。
+// 集計のベースラインを保存できない環境や別のオリジンへの転送は、LiteLLM の一時的な不調と違って直すまで上限が効かないので、
+// open でも警告する。
+func (p *Pre) onSourceError(err error) Decision {
+	if !guard.AllowOnFetchError(p.Config.Budget) {
+		return Deny(guard.FetchFailedReason(err))
+	}
+	p.logf("fetch failed (fail_mode=open): %v", err)
+	d := Allow()
+	if errors.Is(err, spend.ErrBaselineNotSaved) || errors.Is(err, litellm.ErrCrossOrigin) {
+		d.Warning = guard.BudgetOffWarning(err)
+	}
+	return d
 }
 
 func (p *Pre) sleep(ctx context.Context, d time.Duration) error {
@@ -220,14 +240,33 @@ func (p *Post) windowNotice(sessionID string) string {
 		return ""
 	}
 	// 同じ時間帯は「明ける時刻」で識別する。予告の時点で求めた明ける時刻と、入ってから求めた明ける時刻は同じになる。
-	key := sessionID + "|" + resumeKey(resume)
-	if _, seen := p.Store.Load().Announced[key]; seen {
+	if !FirstAnnounce(p.Store, sessionID, resumeKey(resume), now) {
 		return ""
 	}
-	_ = p.Store.Update(func(s *state.State) {
+	return text
+}
+
+// FirstAnnounce はセッション sessionID で topic を知らせるのが初めてかを返し、知らせたことを記録する。
+// 記録できなければ、次も初めてとして扱う（知らせないより重複を選ぶ）。
+func FirstAnnounce(store state.Store, sessionID, topic string, now time.Time) bool {
+	key := sessionID + "|" + topic
+	if _, seen := store.Load().Announced[key]; seen {
+		return false
+	}
+	_ = store.Update(func(s *state.State) {
 		s.Announced = markSeen(s.Announced, key, now)
 	})
-	return text
+	return true
+}
+
+// ForgetAnnounce はセッション sessionID で topic を知らせた記録を消し、次の FirstAnnounce をまた初めてとして扱わせる。
+// 記録が無ければ state.json に書かない。
+func ForgetAnnounce(store state.Store, sessionID, topic string) {
+	key := sessionID + "|" + topic
+	if _, seen := store.Load().Announced[key]; !seen {
+		return
+	}
+	_ = store.Update(func(s *state.State) { delete(s.Announced, key) })
 }
 
 func resumeKey(t *time.Time) string {
@@ -252,6 +291,7 @@ func markSeen(m map[string]time.Time, key string, now time.Time) map[string]time
 }
 
 type preOutput struct {
+	SystemMessage      string `json:"systemMessage,omitempty"`
 	HookSpecificOutput struct {
 		HookEventName            string `json:"hookEventName"`
 		PermissionDecision       string `json:"permissionDecision"`
@@ -273,6 +313,7 @@ type postNoopOutput struct {
 }
 
 type preNoDecisionOutput struct {
+	SystemMessage      string `json:"systemMessage,omitempty"`
 	HookSpecificOutput struct {
 		HookEventName string `json:"hookEventName"`
 	} `json:"hookSpecificOutput"`
@@ -280,11 +321,13 @@ type preNoDecisionOutput struct {
 
 // WriteDecision は pre フックの判定を stdout に書く。
 // 許可（monban としては止めない）は permissionDecision を含まない WritePreNoDecision の応答にする。
+// d.Warning は systemMessage（ユーザーに表示され、判定には影響しない）で伝える。
 func WriteDecision(w io.Writer, d Decision) error {
 	if d.Allow {
-		return WritePreNoDecision(w)
+		return WritePreNoDecision(w, d.Warning)
 	}
 	var o preOutput
+	o.SystemMessage = d.Warning
 	o.HookSpecificOutput.HookEventName = "PreToolUse"
 	o.HookSpecificOutput.PermissionDecision = "deny"
 	o.HookSpecificOutput.PermissionDecisionReason = d.Reason
@@ -294,9 +337,10 @@ func WriteDecision(w io.Writer, d Decision) error {
 // WritePreNoDecision は pre フックの「判定なし」の応答を書く。
 // permissionDecision は任意のフィールドで、"allow" を返すと権限プロンプトを飛ばして自動承認してしまう。
 // monban は止めるだけの門番なので、止めないときは {"hookSpecificOutput":{"hookEventName":"PreToolUse"}} を返し、
-// 通常の権限フロー（allow/deny/ask ルールやユーザーへの確認）に委ねる。
-func WritePreNoDecision(w io.Writer) error {
+// 通常の権限フロー（allow/deny/ask ルールやユーザーへの確認）に委ねる。warning が空でなければ systemMessage に入れる。
+func WritePreNoDecision(w io.Writer, warning string) error {
 	var o preNoDecisionOutput
+	o.SystemMessage = warning
 	o.HookSpecificOutput.HookEventName = "PreToolUse"
 	return writeJSON(w, o)
 }

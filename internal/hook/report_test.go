@@ -46,7 +46,7 @@ func TestReportConfigProblems(t *testing.T) {
 			if r.Budget.Status != BudgetNotChecked || r.Window.Status != WindowNotChecked || r.ResumeAt != nil {
 				t.Errorf("budget=%q window=%q resume=%v", r.Budget.Status, r.Window.Status, r.ResumeAt)
 			}
-			if r.SchemaVersion != 1 {
+			if r.SchemaVersion != 2 {
 				t.Errorf("schema_version = %d", r.SchemaVersion)
 			}
 		})

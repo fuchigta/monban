@@ -302,6 +302,27 @@ func TestReasons(t *testing.T) {
 	}
 }
 
+// 設定や予算を確認できないときの文面は、原因を含み、止めたか止めていないかが分かる。
+func TestFailureTexts(t *testing.T) {
+	err := errors.New("boom")
+	for name, tt := range map[string]struct {
+		text  string
+		wants []string
+	}{
+		"budget off":     {BudgetOffWarning(err), []string{"効いていません", "止めません", "boom"}},
+		"config deny":    {ConfigDenyReason("/c.toml", err), []string{"/c.toml", "拒否しました", "ユーザーに", "boom"}},
+		"config warning": {ConfigWarning("/c.toml", err), []string{"/c.toml", "どちらも効いていません", "boom"}},
+		"internal error": {InternalErrorReason("boom"), []string{"内部エラー", "closed", "boom"}},
+		"sleep gave up":  {TimeoutReason("予算", 90*time.Minute), []string{"予算 の解除を 1h30m0s 待ちました", "拒否しました"}},
+	} {
+		for _, want := range tt.wants {
+			if !strings.Contains(tt.text, want) {
+				t.Errorf("%s: %q missing %q", name, tt.text, want)
+			}
+		}
+	}
+}
+
 func TestResetAt(t *testing.T) {
 	litellmReset := at(8, 9, 0)
 	windowEarly := &litellm.Window{NextReset: at(8, 0, 0)}

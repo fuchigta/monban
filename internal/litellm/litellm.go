@@ -3,11 +3,14 @@ package litellm
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -71,27 +74,79 @@ func (c *Client) FetchKeyInfo(ctx context.Context) (KeyInfo, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	req.Header.Set("Accept", "application/json")
-	hc := c.HTTP
-	if hc == nil {
-		hc = http.DefaultClient
+	hc := http.Client{}
+	if c.HTTP != nil {
+		hc = *c.HTTP
 	}
+	hc.CheckRedirect = checkRedirect
 	resp, err := hc.Do(req)
 	if err != nil {
-		return KeyInfo{}, err
+		return KeyInfo{}, requestError(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		// 本文は接続先が自由に決められ、エラー文は deny の理由としてエージェントに渡るので含めない。
+		return KeyInfo{}, fmt.Errorf("GET /key/info: HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return KeyInfo{}, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 200 {
-			snippet = snippet[:200] + "..."
-		}
-		return KeyInfo{}, fmt.Errorf("GET /key/info: HTTP %d: %s", resp.StatusCode, snippet)
+		return KeyInfo{}, requestError(err)
 	}
 	return ParseKeyInfo(body)
+}
+
+// maxRedirects は従うリダイレクトの回数の上限（net/http の既定と同じ）。
+const maxRedirects = 10
+
+// ErrCrossOrigin は別のオリジンに転送されたことを表す。base_url を直すまで取得できない。
+var ErrCrossOrigin = errors.New("別のオリジン（スキーム・ホスト・ポート）へのリダイレクトには API キーを送らないため中断しました。base_url を転送先に合わせてください")
+
+var errTooManyRedirects = errors.New("リダイレクトが多すぎます")
+
+// checkRedirect は最初のリクエストと同じオリジンへのリダイレクトだけに従う。
+// net/http の既定は、ポートやスキームが違っても同じホスト名（とそのサブドメイン）なら Authorization を送る。
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if origin(req.URL) != origin(via[0].URL) {
+		return ErrCrossOrigin
+	}
+	if len(via) >= maxRedirects {
+		return errTooManyRedirects
+	}
+	return nil
+}
+
+// origin は u のオリジン（スキーム・ホスト・ポート）。省略されたポートは既定値で補う。
+func origin(u *url.URL) string {
+	scheme, port := strings.ToLower(u.Scheme), u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[scheme]
+	}
+	return scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+}
+
+// requestError は通信エラーを、接続先が決めた文字列を含まない形にする。net/http のエラーには
+// Location ヘッダーや壊れた応答の断片、証明書の名前が入ることがあり、そのままではエージェントに渡る。
+func requestError(err error) error {
+	const prefix = "GET /key/info: "
+	for _, known := range []error{ErrCrossOrigin, errTooManyRedirects, http.ErrSchemeMismatch} {
+		if errors.Is(err, known) {
+			return fmt.Errorf(prefix+"%w", known)
+		}
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return errors.New(prefix + "タイムアウトしました")
+	}
+	var cert *tls.CertificateVerificationError
+	if errors.As(err, &cert) {
+		return errors.New(prefix + "TLS 証明書を検証できません")
+	}
+	// 名前解決・接続・送受信の失敗。含まれる接続先は base_url のもの（別のオリジンには従わないため）。
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return fmt.Errorf(prefix+"%w", op)
+	}
+	return errors.New(prefix + "通信に失敗しました（応答の形式が不正、または切断）")
 }
 
 // ParseKeyInfo は /key/info のレスポンスを解釈する。

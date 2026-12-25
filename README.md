@@ -60,7 +60,9 @@ monban skills install
 | `--force` | `--statusline` で既存の別の statusLine を上書きする |
 | `--uninstall` | monban のフックと（monban を指していれば）statusLine を取り除く |
 
-init は冪等です。何度実行してもエントリは重複せず、バイナリの場所が変わっていれば更新されます。init と `--uninstall` が monban のフックとして扱うのは下記の exec form のエントリだけで、それ以外のエントリには触れません。settings.json の他のキーはそのまま保持し、変更がある場合だけ書き込み前に `settings.json.bak` へバックアップします。
+init は冪等です。何度実行してもエントリは重複せず、バイナリの場所が変わっていれば更新されます。init と `--uninstall` が monban のフックとして扱うのは下記の exec form のエントリだけで、それ以外のエントリには触れません。settings.json の他のキーはそのまま保持し、既存のファイルに変更がある場合だけ書き込み前に `settings.json.bak` へバックアップします（新規作成のときは作りません）。
+
+自分のエントリかどうかは、`command` のパスに `monban` を含むか、ファイル名が今実行しているバイナリと同じかで見分けます。バイナリを別名（例: `gate`）で置いても冪等ですが、**`monban` を含まない名前から別の名前に変えると、前のエントリを見分けられず重複します**。名前を変える前に、古い名前のバイナリで `init --uninstall` を実行してください。
 
 組み込まれるフック（matcher `*`）。シェルを介さずバイナリを直接起動する exec form（`args` 付き）で書き込みます:
 
@@ -87,7 +89,7 @@ init は冪等です。何度実行してもエントリは重複せず、バイ
 ## 設定リファレンス
 
 パス: `os.UserConfigDir()/monban/config.toml`（環境変数 `MONBAN_CONFIG` で上書き可）。
-**設定ファイルが無い場合、フックは何もしません。** 未知のキーや不正な値はエラーになります（`monban check` で確認できます）。
+**設定ファイルが無い場合、フックは何もしません。** 未知のキーや不正な値はエラーになり（`monban check` で確認できます）、フックは `fail_mode` に沿って止めるか警告します（[後述](#設定ファイルが不正なとき)）。
 
 ```toml
 [litellm]
@@ -100,7 +102,7 @@ hard_ratio = 1.0
 # soft_usd = 8.0    # 絶対額。設定時は ratio より優先
 # hard_usd = 10.0
 on_hard = "sleep"        # sleep | deny
-fail_mode = "open"       # open | closed（LiteLLM に繋がらないとき）
+fail_mode = "open"       # open | closed（予算を確認できないとき・この設定ファイルが不正なとき）
 cache_ttl_seconds = 60
 # window_reset = "00:00"  # monban 側の日毎集計（後述）
 
@@ -121,10 +123,10 @@ window_lead_minutes = 30  # 禁止時間帯の開始の何分前から「迫っ�
 
 | キー | 既定値 | 説明 |
 |---|---|---|
-| `base_url` | （なし） | LiteLLM プロキシの URL。**空なら予算チェックをしない**（時間帯だけ使う場合） |
+| `base_url` | （なし） | LiteLLM プロキシの URL。**空なら予算チェックをしない**（時間帯だけ使う場合）。`http://` だと API キーが平文で流れるので、`localhost` とループバックアドレス以外では警告する |
 | `api_key_env` | `LITELLM_API_KEY` | API キーを読む環境変数名。キー自体は設定ファイルに書きません |
 
-予算情報は `GET {base_url}/key/info`（`Authorization: Bearer <キー>`）から `spend` / `max_budget` / `budget_reset_at` / `total_spend` を読みます（トップレベル・`info` オブジェクト内のどちらでも可）。`total_spend` は `window_reset` 設定時だけ使います。
+予算情報は `GET {base_url}/key/info`（`Authorization: Bearer <キー>`）から `spend` / `max_budget` / `budget_reset_at` / `total_spend` を読みます（トップレベル・`info` オブジェクト内のどちらでも可）。`total_spend` は `window_reset` 設定時だけ使います。リダイレクトには、スキーム・ホスト・ポートがすべて同じときだけ従います（別のオリジンに API キーを送らないため。`http` から `https` への転送も取得失敗になり上限が効かなくなるので、`base_url` に転送先を書いてください）。
 
 ### `[budget]`
 
@@ -135,7 +137,7 @@ window_lead_minutes = 30  # 禁止時間帯の開始の何分前から「迫っ�
 | `soft_usd` | （なし） | ソフト閾値の絶対額（USD）。設定時は `soft_ratio` より優先 |
 | `hard_usd` | （なし） | ハード閾値の絶対額（USD）。設定時は `hard_ratio` より優先 |
 | `on_hard` | `sleep` | ハードリミット到達時。`sleep` = 予算リセットまで待って自動再開、`deny` = 理由付きで拒否 |
-| `fail_mode` | `open` | LiteLLM から取得できないとき。`open` = 許可、`closed` = 理由付きで拒否 |
+| `fail_mode` | `open` | 予算を確認できないとき（LiteLLM から取得できない、`window_reset` の新しいウィンドウのベースラインを保存できない）と、設定ファイルが不正なとき。`open` = 許可、`closed` = 理由付きで拒否（[後述](#fail-open)） |
 | `cache_ttl_seconds` | `60` | spend のキャッシュ有効期間（秒）。`0` でキャッシュしない |
 | `window_reset` | （なし） | monban 側の集計ウィンドウのリセット時刻 `HH:MM`（ローカル時刻、`00:00`〜`23:59`）。設定すると毎日この時刻から spend を数え直す（[後述](#monban-側の日毎集計window_reset)） |
 
@@ -168,6 +170,7 @@ on_hard = "sleep"        # 上限に達したら次の 00:00 まで待って自�
 注意:
 
 - ベースラインはローカルの `state.json` に持つため、**`state.json` を消すとそのウィンドウは消した時点から数え直し**になります（それまでの分は数えません）。
+- **`state.json` に書き込めないと、新しいウィンドウのベースラインを保存できず集計できません。** 予算を確認できないときと同じく `fail_mode` に従い、`closed` なら拒否、`open` ならユーザーに警告して許可します。今のウィンドウのベースラインが保存済みで読めるなら、次のリセット時刻まではそのまま集計します。LiteLLM 側のリセットでベースラインを 0 に戻す場合も、保存できなくても `spend` をそのまま実効 spend として判定します（ただし `spend` が保存済みの古いベースラインまで増えると、そこからは差し引かれて少なく数えます）。
 - spend は LiteLLM のキー単位なので、**同じキーを他のマシンや他のツールで使った分も合算されます**。逆に、他のマシンの monban とはベースラインを共有しません（各マシンが自分の初回時点から数えます）。
 - ベースラインは `base_url` と API キーのハッシュごとに記録します（キー自体は保存しません）。キーを切り替えると、そのキーのウィンドウは初回扱いになります。
 
@@ -214,7 +217,7 @@ monban status --json
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "state": "window_soon",
   "resume_at": "2026-12-22T18:00:00+09:00",
   "now": "2026-12-22T08:40:00+09:00",
@@ -278,12 +281,29 @@ Claude Code 起動後に環境変数は変えられないので、**実行中の
 
 ### fail-open
 
-- 既定の `fail_mode = "open"` では、LiteLLM に繋がらない・API キーが無い・レスポンスが読めないときに**許可**します。厳密に止めたい場合は `closed` にしてください。
-- 設定ファイルが無い、または不正な場合もフックは何もしません（Claude Code を壊さないため）。不正な設定は `monban check` で非ゼロ終了し、statusline には `monban config error` と表示されます。
+- 既定の `fail_mode = "open"` では、LiteLLM に繋がらない・API キーが無い・レスポンスが読めない・`window_reset` の新しいウィンドウのベースラインを `state.json` に保存できないときに**許可**します。厳密に止めたい場合は `closed` にしてください。
+- 設定ファイルが無い場合もフックは何もしません（Claude Code を壊さないため）。
+
+### 設定ファイルが不正なとき
+
+予算も禁止時間帯も判定できないので、pre フックは設定ファイルの文面から `fail_mode` の意図を読み取って決めます。
+
+| 設定ファイル | pre フック |
+|---|---|
+| `fail_mode` の値が `open` と読み取れない（`"closed"`、`"close"` など。テーブル名の書き間違いや構文エラーがあっても） | 理由付きで拒否 |
+| `fail_mode` が無く、コメント以外のどこかに `closed` と書いてある（キー名の書き間違いなど） | 理由付きで拒否 |
+| 読み取り権限が無い、UTF-16 で保存されているなど、中身が分からない | 理由付きで拒否 |
+| 上のどれでもない（`open` と書いてある、`fail_mode` を書いていない） | セッションごとに一度、ユーザーに警告して許可 |
+
+- `guard.require_env` を読み取れれば、その条件を満たさないセッションでは何もしません。
+- 拒否されている間はエージェントも設定を直せません。人が直すか、[`off` ファイル](#バイパス手動解除)で解除してください。
+- `monban check` は理由とフックの動きを表示して非ゼロで終了し、statusline には `monban config error` と表示されます。
 
 ### 出力とログ
 
-- フックはどの経路でも exit 0 で終わり、stdout には Claude Code の公式スキーマに沿った JSON オブジェクトを 1 つだけ出します。止めないときは、pre は `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}`、post は `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` を出します（設定ファイルが無い・不正・無効化中の場合も同じ）。
+- pre は、次のときに `systemMessage` でユーザーに警告します（エージェントへの判定は変わりません）。設定ファイルが不正で許可した、集計のベースラインを保存できないか別のオリジンに転送されて予算を確認できず許可した、`base_url` が `http://` で API キーが平文で流れる。どれもセッションごとに一度で、直ったことを pre が確かめた後に再び起きれば、また警告します。`state.json` に書けない環境では毎回出ます。
+- LiteLLM のエラーは、HTTP ステータスか通信エラーの種類だけを伝えます。応答の本文は表示もログにも出しません。
+- フックはどの経路でも exit 0 で終わり、stdout には Claude Code の公式スキーマに沿った JSON オブジェクトを 1 つだけ出します。止めないときは、pre は `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}`、post は `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` を出します（設定ファイルが無い・無効化中の場合も同じ）。
 - pre は `permissionDecision: "allow"` を返しません。`allow` は権限プロンプトを飛ばしてツールを自動承認してしまうためです。monban は止めるだけで、承認は通常の権限フロー（settings の allow/ask/deny ルールやユーザーの確認）に任せます。
 - 判定中に予期しない内部エラー（panic）が起きても、フックは異常終了しません。pre は `fail_mode` に従い（`open` なら判定なし、`closed` なら deny）、post は何もしない応答を返します。エラー内容は stderr に出ます。
 - ログは `MONBAN_DEBUG=1` のときだけ stderr に出ます。
@@ -299,7 +319,7 @@ PostToolUse で、次のときに `additionalContext` で知らせます。両�
 
 ### statusline
 
-`monban $3.20/$10.00 32%` の形式で、分母はハード閾値です（`window_reset` 設定時の分子はウィンドウ内の実効 spend）。ソフト到達で `⚠`、ハード到達で `⛔`、禁止時間帯内なら `⏸ until 18:00` が付きます（隙間なく続く時間帯は最後の終了時刻。8 日以内に明けなければ `⏸ until ?`）。バイパス中は `monban OFF`、`require_env` が不成立のセッションでは `monban idle`、取得失敗時は `monban $?`、設定ファイルが無ければ空行です。HTTP タイムアウトは 2 秒で、キャッシュを使います。
+`monban $3.20/$10.00 32%` の形式で、分母はハード閾値です（`window_reset` 設定時の分子はウィンドウ内の実効 spend）。ソフト到達で `⚠`、ハード到達で `⛔`、禁止時間帯内なら `⏸ until 18:00` が付きます（隙間なく続く時間帯は最後の終了時刻。8 日以内に明けなければ `⏸ until ?`）。バイパス中は `monban OFF`、`require_env` が不成立のセッションでは `monban idle`、予算を確認できないときは `monban $?`、設定ファイルが無ければ空行です。HTTP タイムアウトは 2 秒で、キャッシュを使います。
 
 ### Windows
 

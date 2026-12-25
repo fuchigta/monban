@@ -151,9 +151,27 @@ func BudgetDenyReason(info litellm.KeyInfo, t Thresholds, now time.Time) string 
 		FormatUSD(info.Spend), windowNote(info, now), FormatUSD(t.Hard), reset)
 }
 
-// FetchFailedReason は fail_mode = closed で deny するときの理由。
+// FetchFailedReason は予算を確認できず、fail_mode = closed で deny するときの理由。
 func FetchFailedReason(err error) string {
-	return fmt.Sprintf("[monban] LiteLLM から予算情報を取得できないため、fail_mode = closed によりツール実行を拒否しました: %v", err)
+	return fmt.Sprintf("[monban] 予算を確認できないため、fail_mode = closed によりツール実行を拒否しました: %v", err)
+}
+
+// BudgetOffWarning は直すまで予算を確認できない状態で、fail_mode = open で止めずに通すときのユーザー向けの警告。
+func BudgetOffWarning(err error) string {
+	return fmt.Sprintf("[monban] 予算の上限が効いていません（fail_mode = open のためツール実行は止めません）: %v", err)
+}
+
+// PlaintextKeyWarning は base_url が http:// で API キーが平文で流れるときのユーザー向けの警告。
+const PlaintextKeyWarning = "[monban] litellm.base_url が http:// のため、API キーが暗号化されずに送られます。https:// を使ってください。"
+
+// ConfigDenyReason は設定ファイルが不正で、fail_mode = closed 相当として deny するときの理由。
+func ConfigDenyReason(path string, err error) string {
+	return fmt.Sprintf("[monban] 設定ファイル %s を使えず、fail_mode = closed とみなしてツール実行を拒否しました。自分で直そうとせず、作業を止めてユーザーに設定の修正を依頼してください（確認は monban check）: %v", path, err)
+}
+
+// ConfigWarning は設定ファイルが不正で、fail_mode = open として止めずに通すときのユーザー向けの警告。
+func ConfigWarning(path string, err error) string {
+	return fmt.Sprintf("[monban] 設定ファイル %s を使えないため、予算と禁止時間帯のどちらも効いていません。monban check で確認して直してください: %v", path, err)
 }
 
 // InternalErrorReason は判定中の内部エラー（panic）で fail_mode = closed により deny するときの理由。

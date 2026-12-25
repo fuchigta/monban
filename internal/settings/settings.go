@@ -16,6 +16,7 @@ import (
 // Options は Apply の動作指定。
 type Options struct {
 	// Exe は monban バイナリのネイティブな絶対パス（クォートも変換もしない）。
+	// 自分のエントリを見分けるのにも使うので、Uninstall でも渡す。
 	Exe         string
 	PreTimeout  int
 	PostTimeout int
@@ -26,8 +27,10 @@ type Options struct {
 
 // Result は Apply の結果。
 type Result struct {
-	Data     []byte
-	Changed  bool
+	Data    []byte
+	Changed bool
+	// Created は InstallFile がファイルを新規作成したか（このときバックアップは無い）。
+	Created  bool
 	Warnings []string
 }
 
@@ -50,10 +53,18 @@ func QuoteIfNeeded(p string) string {
 	return p
 }
 
+// isMonbanBinary は path が monban のバイナリを指すとみなせるかを判定する。パスに "monban" を含むか、
+// ファイル名が今動いているバイナリ exe と同じなら真（別名にしたバイナリを置き場所ごと移しても見分けられる）。
+// Windows のファイル名は大文字小文字を区別しないので、比較では無視する。
+func isMonbanBinary(path, exe string) bool {
+	return strings.Contains(path, "monban") ||
+		exe != "" && strings.EqualFold(filepath.Base(path), filepath.Base(exe))
+}
+
 // isMonbanHook は entry が monban の hook sub の exec form エントリ
 // （command が monban バイナリ、args が ["hook", sub]）かを判定する。
-func isMonbanHook(entry object, sub string) bool {
-	if !strings.Contains(entry.getString("command"), "monban") {
+func isMonbanHook(entry object, sub, exe string) bool {
+	if !isMonbanBinary(entry.getString("command"), exe) {
 		return false
 	}
 	raw, ok := entry.get("args")
@@ -81,8 +92,13 @@ func hookEntry(base object, exe, sub string, timeout int) json.RawMessage {
 	return entry.raw()
 }
 
-func isMonbanStatusCommand(cmd string) bool {
-	return strings.Contains(cmd, "monban") && strings.Contains(cmd, "statusline")
+// isMonbanStatusCommand は statusLine のコマンド cmd が monban のものかを判定する。
+func isMonbanStatusCommand(cmd, exe string) bool {
+	if strings.Contains(cmd, "monban") && strings.Contains(cmd, "statusline") {
+		return true
+	}
+	bin, ok := strings.CutSuffix(cmd, " statusline")
+	return ok && isMonbanBinary(strings.Trim(bin, `"`), exe)
 }
 
 // Apply は settings.json の内容 orig（nil/空なら {} とみなす）に変更を適用する。
@@ -112,11 +128,7 @@ func Apply(orig []byte, opts Options) (Result, error) {
 		{"PostToolUse", "post", opts.PostTimeout},
 	}
 	for _, ev := range events {
-		exe := opts.Exe
-		if opts.Uninstall {
-			exe = ""
-		}
-		if err := updateEvent(&hooks, ev.name, ev.sub, exe, ev.timeout); err != nil {
+		if err := updateEvent(&hooks, ev.name, ev.sub, ev.timeout, opts); err != nil {
 			return res, fmt.Errorf("settings.json hooks.%s: %w", ev.name, err)
 		}
 	}
@@ -154,10 +166,10 @@ func compact(b []byte) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
-// updateEvent は hooks[event] の monban エントリを exe の exec form に更新する。
-// exe が空なら monban エントリを取り除く。
+// updateEvent は hooks[event] の monban エントリを opts.Exe の exec form に更新する。
+// opts.Uninstall なら monban エントリを取り除く。
 // 既存の monban エントリが単独のグループにあればその場で更新し、重複は取り除く。
-func updateEvent(hooks *object, event, sub, exe string, timeout int) error {
+func updateEvent(hooks *object, event, sub string, timeout int, opts Options) error {
 	var groups []json.RawMessage
 	if raw, ok := hooks.get(event); ok && string(bytes.TrimSpace(raw)) != "null" {
 		var err error
@@ -189,7 +201,7 @@ func updateEvent(hooks *object, event, sub, exe string, timeout int) error {
 		monbanCount := 0
 		for _, eraw := range entries {
 			entry, err := parseObject(eraw)
-			if err != nil || !isMonbanHook(entry, sub) {
+			if err != nil || !isMonbanHook(entry, sub, opts.Exe) {
 				keep = append(keep, eraw)
 				continue
 			}
@@ -199,11 +211,11 @@ func updateEvent(hooks *object, event, sub, exe string, timeout int) error {
 			out = append(out, graw)
 			continue
 		}
-		if exe != "" && !found && len(keep) == 0 && monbanCount == 1 {
+		if !opts.Uninstall && !found && len(keep) == 0 && monbanCount == 1 {
 			// 単独の monban エントリ: その場で更新して位置を保つ。
 			entry, _ := parseObject(entries[0])
 			group.setValue("matcher", "*")
-			group.set("hooks", arrayRaw([]json.RawMessage{hookEntry(entry, exe, sub, timeout)}))
+			group.set("hooks", arrayRaw([]json.RawMessage{hookEntry(entry, opts.Exe, sub, timeout)}))
 			out = append(out, group.raw())
 			found = true
 			continue
@@ -215,10 +227,10 @@ func updateEvent(hooks *object, event, sub, exe string, timeout int) error {
 		out = append(out, group.raw())
 	}
 
-	if exe != "" && !found {
+	if !opts.Uninstall && !found {
 		group := object{}
 		group.setValue("matcher", "*")
-		group.set("hooks", arrayRaw([]json.RawMessage{hookEntry(nil, exe, sub, timeout)}))
+		group.set("hooks", arrayRaw([]json.RawMessage{hookEntry(nil, opts.Exe, sub, timeout)}))
 		out = append(out, group.raw())
 	}
 
@@ -238,7 +250,7 @@ func updateStatusLine(root *object, opts Options, res *Result) error {
 	if exists {
 		if obj, err := parseObject(raw); err == nil {
 			current = obj
-			isMonban = isMonbanStatusCommand(obj.getString("command"))
+			isMonban = isMonbanStatusCommand(obj.getString("command"), opts.Exe)
 		}
 	}
 
@@ -299,5 +311,6 @@ func InstallFile(path string, opts Options) (Result, error) {
 	if err := os.WriteFile(path, res.Data, perm); err != nil {
 		return res, err
 	}
+	res.Created = !existed
 	return res, nil
 }

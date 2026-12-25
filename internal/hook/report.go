@@ -10,19 +10,21 @@ import (
 )
 
 // ReportSchemaVersion は monban status --json の形式の版。項目の意味を変えたり消したりしたら上げる。
-const ReportSchemaVersion = 1
+//
+//	2: config_error でフックが何もしないとは限らなくなった（fail_mode が closed 相当ならツール実行を拒否する）。
+const ReportSchemaVersion = 2
 
 // Report の state。上から順に優先する（複数当てはまるときは先のもの）。
 const (
 	StateUnconfigured      = "unconfigured"       // 設定ファイルが無い（フックは何もしない）
-	StateConfigError       = "config_error"       // 設定ファイルが不正（フックは何もしない）
+	StateConfigError       = "config_error"       // 設定ファイルが不正（fail_mode が closed 相当なら拒否、それ以外は警告だけ）
 	StateBypassed          = "bypassed"           // MONBAN_OFF=1 か off ファイル（フックは何もしない）
 	StateInactive          = "inactive"           // guard.require_env が不成立（このセッションには効かない）
 	StateWindowActive      = "window_active"      // 禁止時間帯の中
 	StateBudgetExhausted   = "budget_exhausted"   // ハードリミット到達
 	StateBudgetNear        = "budget_near"        // ソフトリミット到達
 	StateWindowSoon        = "window_soon"        // 禁止時間帯の開始が notify.window_lead_minutes 以内
-	StateBudgetUnavailable = "budget_unavailable" // 予算情報を取得できない（fail_mode に従う）
+	StateBudgetUnavailable = "budget_unavailable" // 予算を確認できない（fail_mode に従う）
 	StateNormal            = "normal"
 )
 
@@ -30,7 +32,7 @@ const (
 const (
 	BudgetDisabled    = "disabled"    // litellm.base_url が未設定
 	BudgetNotChecked  = "not_checked" // 設定を読めない・このセッションでは取得しない
-	BudgetUnavailable = "unavailable" // 取得に失敗
+	BudgetUnavailable = "unavailable" // 取得に失敗、または window_reset の集計のベースラインを保存できない
 	BudgetExhausted   = "exhausted"
 	BudgetNear        = "near"
 	BudgetNoLimit     = "no_limit" // ハード閾値が無い（max_budget も hard_usd も無い）
