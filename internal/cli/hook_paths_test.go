@@ -213,8 +213,24 @@ func TestHookStateUnwritable(t *testing.T) {
 		te.app.StatePath = filepath.Join(blocker, "state.json")
 		return te
 	}
-	t.Run("pre", func(t *testing.T) {
+	// window_reset の集計の起点を保存できなければ、fail_mode に従う。
+	t.Run("pre, fail open", func(t *testing.T) {
 		te := setup(t)
+		for range 2 { // 知らせたことも記録できないので、毎回警告する
+			te.stdout.Reset()
+			runHook(t, te, "pre")
+			assertPreWarning(t, te.stdout, "予算の上限が効いていません")
+		}
+	})
+	t.Run("pre, fail closed", func(t *testing.T) {
+		te := setup(t)
+		te.writeConfig(t, budgetConfig+"\n[budget]\nhard_usd = 10.0\nwindow_reset = \"00:00\"\nfail_mode = \"closed\"\n")
+		runHook(t, te, "pre")
+		assertPreDeny(t, te.stdout, "集計の起点を state.json に保存できません")
+	})
+	t.Run("pre, no window_reset, fail closed", func(t *testing.T) {
+		te := setup(t)
+		te.writeConfig(t, budgetConfig+"\n[budget]\nhard_usd = 1000.0\nfail_mode = \"closed\"\n")
 		runHook(t, te, "pre")
 		assertStdoutJSON(t, te.stdout, preNoDecisionJSON)
 	})

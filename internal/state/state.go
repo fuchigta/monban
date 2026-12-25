@@ -18,7 +18,8 @@ type State struct {
 	// Windows は集計ウィンドウの状態。キーは spend.CacheKeyFor（base_url + API キーのハッシュ）。
 	Windows map[string]*Window   `json:"windows,omitempty"`
 	Warned  map[string]time.Time `json:"warned,omitempty"`
-	// Announced は禁止時間帯のアナウンス済みの記録。キーは「セッション ID|時間帯が明ける時刻」。
+	// Announced は禁止時間帯のアナウンスと pre フックの警告の、知らせ済みの記録。
+	// キーは「セッション ID|時間帯が明ける時刻」か「セッション ID|警告の種類」。
 	Announced map[string]time.Time `json:"announced,omitempty"`
 }
 

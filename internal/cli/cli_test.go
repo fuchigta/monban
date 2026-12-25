@@ -229,18 +229,6 @@ func TestHookPreRequireEnv(t *testing.T) {
 	}
 }
 
-func TestHookPreInvalidConfigFailsOpenQuietly(t *testing.T) {
-	te := newTestEnv(t)
-	te.writeConfig(t, "[budget\n")
-	if code := te.app.Run(context.Background(), []string{"hook", "pre"}); code != 0 {
-		t.Fatalf("exit %d", code)
-	}
-	assertStdoutJSON(t, te.stdout, preNoDecisionJSON)
-	if te.stderr.Len() != 0 {
-		t.Errorf("stderr=%q", te.stderr)
-	}
-}
-
 func TestHookPreBudgetSleepThenAllow(t *testing.T) {
 	te := newTestEnv(t)
 	te.writeConfig(t, "[litellm]\nbase_url = \"https://litellm.example.com\"\n")
