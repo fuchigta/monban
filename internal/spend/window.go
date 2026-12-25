@@ -2,11 +2,17 @@ package spend
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/fuchigta/monban/internal/litellm"
 	"github.com/fuchigta/monban/internal/state"
 )
+
+// ErrBaselineNotSaved は集計ウィンドウのベースラインを state.json に保存できないことを表す。
+// 保存できないと次のフックがまた今の累計から数え始め、実効 spend がいつまでも 0 付近になって上限が効かない。
+var ErrBaselineNotSaved = errors.New("window_reset の集計の起点を state.json に保存できません")
 
 // Windowed は monban 側の集計ウィンドウ（budget.window_reset）を適用する Source。
 // 返す KeyInfo の Spend はウィンドウ内の実効 spend（カウンタ − ベースライン）で、Window に詳細が入る。
@@ -17,6 +23,7 @@ type Windowed struct {
 }
 
 // Get はカウンタを取得し、必要ならウィンドウを更新して実効 spend を返す。
+// 更新したウィンドウを保存できなければ ErrBaselineNotSaved を返す（扱いは fail_mode に従う）。
 func (w *Windowed) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error) {
 	c := w.Cached
 	now := c.Now()
@@ -32,19 +39,28 @@ func (w *Windowed) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error)
 
 	win, eff, changed := ApplyWindow(cur, counter, name, fetchedAt, now, w.ResetMin)
 	// 書き込みは変化があるときだけ（毎回のフックで state.json を書かない）。
-	// 保存に失敗しても判定は続ける。
 	if changed {
-		_ = c.Store.Update(func(s *state.State) {
-			// 他のフックプロセスが先に更新しているかもしれないので、読み直した値で計算し直す。
-			win, eff, changed = ApplyWindow(s.Windows[c.CacheKey], counter, name, fetchedAt, now, w.ResetMin)
-			if !changed {
-				return
-			}
-			if s.Windows == nil {
-				s.Windows = map[string]*state.Window{}
-			}
-			s.Windows[c.CacheKey] = &win
-		})
+		save := func() error {
+			return c.Store.Update(func(s *state.State) {
+				// 他のフックプロセスが先に更新しているかもしれないので、読み直した値で計算し直す。
+				win, eff, changed = ApplyWindow(s.Windows[c.CacheKey], counter, name, fetchedAt, now, w.ResetMin)
+				if !changed {
+					return
+				}
+				if s.Windows == nil {
+					s.Windows = map[string]*state.Window{}
+				}
+				s.Windows[c.CacheKey] = &win
+			})
+		}
+		err := save()
+		if err != nil && changed {
+			// 並行するフックとの競合で失敗しただけなら、読み直せば相手が保存したウィンドウを使える。
+			err = save()
+		}
+		if err != nil && changed {
+			return litellm.KeyInfo{}, fmt.Errorf("%w: %w", ErrBaselineNotSaved, err)
+		}
 	}
 
 	info.Spend = eff
