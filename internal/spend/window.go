@@ -12,7 +12,7 @@ import (
 
 // ErrBaselineNotSaved は集計ウィンドウのベースラインを state.json に保存できないことを表す。
 // 保存できないと次のフックがまた今の累計から数え始め、実効 spend がいつまでも 0 付近になって上限が効かない。
-var ErrBaselineNotSaved = errors.New("window_reset の集計の起点を state.json に保存できません")
+var ErrBaselineNotSaved = errors.New("window_reset の集計のベースラインを state.json に保存できません")
 
 // Windowed は monban 側の集計ウィンドウ（budget.window_reset）を適用する Source。
 // 返す KeyInfo の Spend はウィンドウ内の実効 spend（カウンタ − ベースライン）で、Window に詳細が入る。
@@ -53,13 +53,11 @@ func (w *Windowed) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error)
 				s.Windows[c.CacheKey] = &win
 			})
 		}
-		err := save()
-		if err != nil && changed {
-			// 並行するフックとの競合で失敗しただけなら、読み直せば相手が保存したウィンドウを使える。
-			err = save()
-		}
-		if err != nil && changed {
-			return litellm.KeyInfo{}, fmt.Errorf("%w: %w", ErrBaselineNotSaved, err)
+		if save() != nil {
+			// 並行するフックとの競合で失敗しただけなら、やり直せば保存できるか、相手が保存したウィンドウを使える。
+			if err := save(); err != nil && changed {
+				return litellm.KeyInfo{}, fmt.Errorf("%w: %w", ErrBaselineNotSaved, err)
+			}
 		}
 	}
 

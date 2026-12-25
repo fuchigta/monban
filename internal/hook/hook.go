@@ -130,7 +130,7 @@ func (p *Pre) Run(ctx context.Context) Decision {
 }
 
 // onSourceError は予算を確認できないときの判定（fail_mode に従う）。
-// 集計の起点を保存できない環境や別のオリジンへの転送は、LiteLLM の一時的な不調と違って直すまで上限が効かないので、
+// 集計のベースラインを保存できない環境や別のオリジンへの転送は、LiteLLM の一時的な不調と違って直すまで上限が効かないので、
 // open でも警告する。
 func (p *Pre) onSourceError(err error) Decision {
 	if !guard.AllowOnFetchError(p.Config.Budget) {

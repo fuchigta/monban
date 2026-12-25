@@ -137,7 +137,7 @@ window_lead_minutes = 30  # 禁止時間帯の開始の何分前から「迫っ�
 | `soft_usd` | （なし） | ソフト閾値の絶対額（USD）。設定時は `soft_ratio` より優先 |
 | `hard_usd` | （なし） | ハード閾値の絶対額（USD）。設定時は `hard_ratio` より優先 |
 | `on_hard` | `sleep` | ハードリミット到達時。`sleep` = 予算リセットまで待って自動再開、`deny` = 理由付きで拒否 |
-| `fail_mode` | `open` | 予算を確認できないとき（LiteLLM から取得できない、`window_reset` の集計の起点を保存できない）と、設定ファイルが不正なとき。`open` = 許可、`closed` = 理由付きで拒否（[後述](#fail-open)） |
+| `fail_mode` | `open` | 予算を確認できないとき（LiteLLM から取得できない、`window_reset` の集計のベースラインを保存できない）と、設定ファイルが不正なとき。`open` = 許可、`closed` = 理由付きで拒否（[後述](#fail-open)） |
 | `cache_ttl_seconds` | `60` | spend のキャッシュ有効期間（秒）。`0` でキャッシュしない |
 | `window_reset` | （なし） | monban 側の集計ウィンドウのリセット時刻 `HH:MM`（ローカル時刻、`00:00`〜`23:59`）。設定すると毎日この時刻から spend を数え直す（[後述](#monban-側の日毎集計window_reset)） |
 
@@ -281,7 +281,7 @@ Claude Code 起動後に環境変数は変えられないので、**実行中の
 
 ### fail-open
 
-- 既定の `fail_mode = "open"` では、LiteLLM に繋がらない・API キーが無い・レスポンスが読めない・`window_reset` の集計の起点を `state.json` に保存できないときに**許可**します。厳密に止めたい場合は `closed` にしてください。
+- 既定の `fail_mode = "open"` では、LiteLLM に繋がらない・API キーが無い・レスポンスが読めない・`window_reset` の集計のベースラインを `state.json` に保存できないときに**許可**します。厳密に止めたい場合は `closed` にしてください。
 - 設定ファイルが無い場合もフックは何もしません（Claude Code を壊さないため）。
 
 ### 設定ファイルが不正なとき
@@ -301,7 +301,7 @@ Claude Code 起動後に環境変数は変えられないので、**実行中の
 
 ### 出力とログ
 
-- pre は、次のときに `systemMessage` でユーザーに警告します（エージェントへの判定は変わりません）。設定ファイルが不正で許可した、集計の起点を保存できないか別のオリジンに転送されて予算を確認できず許可した、`base_url` が `http://` で API キーが平文で流れる。どれもセッションごとに一度ですが、`state.json` に書けない環境では毎回出ます。
+- pre は、次のときに `systemMessage` でユーザーに警告します（エージェントへの判定は変わりません）。設定ファイルが不正で許可した、集計のベースラインを保存できないか別のオリジンに転送されて予算を確認できず許可した、`base_url` が `http://` で API キーが平文で流れる。どれもセッションごとに一度ですが、`state.json` に書けない環境では毎回出ます。
 - LiteLLM のエラーは、HTTP ステータスか通信エラーの種類だけを伝えます。応答の本文は表示もログにも出しません。
 - フックはどの経路でも exit 0 で終わり、stdout には Claude Code の公式スキーマに沿った JSON オブジェクトを 1 つだけ出します。止めないときは、pre は `{"hookSpecificOutput":{"hookEventName":"PreToolUse"}}`、post は `{"hookSpecificOutput":{"hookEventName":"PostToolUse"}}` を出します（設定ファイルが無い・無効化中の場合も同じ）。
 - pre は `permissionDecision: "allow"` を返しません。`allow` は権限プロンプトを飛ばしてツールを自動承認してしまうためです。monban は止めるだけで、承認は通常の権限フロー（settings の allow/ask/deny ルールやユーザーの確認）に任せます。

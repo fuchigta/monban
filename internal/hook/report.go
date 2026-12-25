@@ -32,7 +32,7 @@ const (
 const (
 	BudgetDisabled    = "disabled"    // litellm.base_url が未設定
 	BudgetNotChecked  = "not_checked" // 設定を読めない・このセッションでは取得しない
-	BudgetUnavailable = "unavailable" // 取得に失敗、または window_reset の集計の起点を保存できない
+	BudgetUnavailable = "unavailable" // 取得に失敗、または window_reset の集計のベースラインを保存できない
 	BudgetExhausted   = "exhausted"
 	BudgetNear        = "near"
 	BudgetNoLimit     = "no_limit" // ハード閾値が無い（max_budget も hard_usd も無い）

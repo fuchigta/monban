@@ -23,6 +23,11 @@
 #   internal/spend     96.9%  -> 96
 #   internal/state     81.1%  -> 81
 #   cmd/monban          0.0%  （除外。下記）
+#
+# 再実測（2026-12-25、go1.23.0。脅威モデルで見つかった経路を直してテストを足した後）。上がった分を引き上げた:
+#   internal/cli 89.4% -> 89、internal/config 99.1% -> 99、internal/guard 100.0% -> 100、
+#   internal/litellm 97.3% -> 97、internal/spend 98.6% -> 98
+#   （internal/hook 96.5%・internal/settings 88.98%・internal/skills 91.8%・internal/state 81.1% は据え置き）
 profile: cover.out
 
 threshold:
@@ -41,20 +46,20 @@ exclude:
 
 override:
   - path: ^internal/cli$
-    threshold: 88
+    threshold: 89
   - path: ^internal/config$
-    threshold: 98
+    threshold: 99
   - path: ^internal/guard$
-    threshold: 98
+    threshold: 100
   - path: ^internal/hook$
     threshold: 96
   - path: ^internal/litellm$
-    threshold: 90
+    threshold: 97
   - path: ^internal/settings$
     threshold: 88
   - path: ^internal/skills$
     threshold: 91
   - path: ^internal/spend$
-    threshold: 96
+    threshold: 98
   - path: ^internal/state$
     threshold: 81
