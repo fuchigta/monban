@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -123,4 +125,17 @@ func TestPlaintextKeyWarning(t *testing.T) {
 	if out := te.stdout.String(); !strings.Contains(out, `"deny"`) || !strings.Contains(out, text) {
 		t.Errorf("want deny with warning: %s", out)
 	}
+}
+
+// open で通すとき、一時的な失敗では警告せず、base_url を直すまで続く別オリジンへの転送では警告する。
+func TestHookPreFailOpenWarnsOnlyOnPersistentFailure(t *testing.T) {
+	te := newBudgetEnv(t, "", litellm.KeyInfo{})
+	te.fetcher.err = errors.New("down")
+	runHook(t, te, "pre")
+	assertStdoutJSON(t, te.stdout, preNoDecisionJSON)
+
+	te.fetcher.err = fmt.Errorf("GET /key/info: %w", litellm.ErrCrossOrigin)
+	setSession(te, "s1")
+	runHook(t, te, "pre")
+	assertPreWarning(t, te.stdout, "予算の上限が効いていません")
 }

@@ -41,8 +41,8 @@ func TestFetchKeyInfoCrossPortRedirect(t *testing.T) {
 	srv := redirectTo(t, target.URL+"/"+marker)
 
 	_, err := fetch(srv.URL, nil)
-	if !errors.Is(err, errCrossOrigin) {
-		t.Errorf("err = %v, want errCrossOrigin", err)
+	if !errors.Is(err, ErrCrossOrigin) {
+		t.Errorf("err = %v, want ErrCrossOrigin", err)
 	}
 	if err != nil && strings.Contains(err.Error(), marker) {
 		t.Errorf("error leaks the redirect target: %v", err)

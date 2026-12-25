@@ -28,6 +28,7 @@ PostToolUse の追加コンテキストとして `[monban] ...` が届いたら�
    | `window_soon` | `window.next_start` までに終わる単位だけ進める。終わらない作業には手を付けず、区切りでコミットし、`resume_at`（時間帯が明ける時刻）に再開を予約して止まる |
    | `window_active` / `budget_exhausted` | すぐ止まる。変更をコミットし、残作業を書き残し、`resume_at` に再開を予約する |
    | `budget_unavailable` | 予算が分からない。`budget.fail_mode` が `closed` なら、次のツール実行は拒否される。区切りで止まってユーザーに知らせる |
+   | `config_error` | 予算も禁止時間帯も判定できていない。自分で設定を直さず、区切りで止まってユーザーに知らせる |
    | `normal` | そのまま続けてよい |
 
 3. 止まる前に引き継ぎを書く（「止まる前の引き継ぎ」）。

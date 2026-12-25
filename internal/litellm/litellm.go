@@ -98,16 +98,16 @@ func (c *Client) FetchKeyInfo(ctx context.Context) (KeyInfo, error) {
 // maxRedirects は従うリダイレクトの回数の上限（net/http の既定と同じ）。
 const maxRedirects = 10
 
-var (
-	errCrossOrigin      = errors.New("別のオリジン（スキーム・ホスト・ポート）へのリダイレクトには API キーを送らないため中断しました。base_url を転送先に合わせてください")
-	errTooManyRedirects = errors.New("リダイレクトが多すぎます")
-)
+// ErrCrossOrigin は別のオリジンに転送されたことを表す。base_url を直すまで取得できない。
+var ErrCrossOrigin = errors.New("別のオリジン（スキーム・ホスト・ポート）へのリダイレクトには API キーを送らないため中断しました。base_url を転送先に合わせてください")
+
+var errTooManyRedirects = errors.New("リダイレクトが多すぎます")
 
 // checkRedirect は最初のリクエストと同じオリジンへのリダイレクトだけに従う。
 // net/http の既定は、ポートやスキームが違っても同じホスト名（とそのサブドメイン）なら Authorization を送る。
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if origin(req.URL) != origin(via[0].URL) {
-		return errCrossOrigin
+		return ErrCrossOrigin
 	}
 	if len(via) >= maxRedirects {
 		return errTooManyRedirects
@@ -128,7 +128,7 @@ func origin(u *url.URL) string {
 // Location ヘッダーや壊れた応答の断片、証明書の名前が入ることがあり、そのままではエージェントに渡る。
 func requestError(err error) error {
 	const prefix = "GET /key/info: "
-	for _, known := range []error{errCrossOrigin, errTooManyRedirects, http.ErrSchemeMismatch} {
+	for _, known := range []error{ErrCrossOrigin, errTooManyRedirects, http.ErrSchemeMismatch} {
 		if errors.Is(err, known) {
 			return fmt.Errorf(prefix+"%w", known)
 		}

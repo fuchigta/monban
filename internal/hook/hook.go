@@ -12,6 +12,7 @@ import (
 
 	"github.com/fuchigta/monban/internal/config"
 	"github.com/fuchigta/monban/internal/guard"
+	"github.com/fuchigta/monban/internal/litellm"
 	"github.com/fuchigta/monban/internal/spend"
 	"github.com/fuchigta/monban/internal/state"
 )
@@ -129,15 +130,16 @@ func (p *Pre) Run(ctx context.Context) Decision {
 }
 
 // onSourceError は予算を確認できないときの判定（fail_mode に従う）。
-// LiteLLM の一時的な不調と違い、集計の起点を保存できない環境は直すまで上限が効かないので、open でも警告する。
+// 集計の起点を保存できない環境や別のオリジンへの転送は、LiteLLM の一時的な不調と違って直すまで上限が効かないので、
+// open でも警告する。
 func (p *Pre) onSourceError(err error) Decision {
 	if !guard.AllowOnFetchError(p.Config.Budget) {
 		return Deny(guard.FetchFailedReason(err))
 	}
 	p.logf("fetch failed (fail_mode=open): %v", err)
 	d := Allow()
-	if errors.Is(err, spend.ErrBaselineNotSaved) {
-		d.Warning = guard.BaselineWarning(err)
+	if errors.Is(err, spend.ErrBaselineNotSaved) || errors.Is(err, litellm.ErrCrossOrigin) {
+		d.Warning = guard.BudgetOffWarning(err)
 	}
 	return d
 }

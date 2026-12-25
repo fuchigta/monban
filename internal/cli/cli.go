@@ -302,7 +302,7 @@ func (a *App) preDecision(ctx context.Context) (d hook.Decision) {
 	if cfg.LiteLLM.PlaintextKey() {
 		plaintext = guard.PlaintextKeyWarning
 	}
-	d.Warning = a.firstWarnings(in.SessionID, preWarning{"baseline", d.Warning}, preWarning{"plaintext-key", plaintext})
+	d.Warning = a.firstWarnings(in.SessionID, preWarning{"budget", d.Warning}, preWarning{"plaintext-key", plaintext})
 	return d
 }
 

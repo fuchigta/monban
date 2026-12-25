@@ -156,8 +156,8 @@ func FetchFailedReason(err error) string {
 	return fmt.Sprintf("[monban] 予算を確認できないため、fail_mode = closed によりツール実行を拒否しました: %v", err)
 }
 
-// BaselineWarning は集計の起点を保存できず、fail_mode = open で止めずに通すときのユーザー向けの警告。
-func BaselineWarning(err error) string {
+// BudgetOffWarning は直すまで予算を確認できない状態で、fail_mode = open で止めずに通すときのユーザー向けの警告。
+func BudgetOffWarning(err error) string {
 	return fmt.Sprintf("[monban] 予算の上限が効いていません（fail_mode = open のためツール実行は止めません）: %v", err)
 }
 
