@@ -48,7 +48,7 @@
 | `budget_exhausted` | 予算のハードリミット到達 | ツール実行を待たせる / 拒否する（`budget.on_hard`） |
 | `budget_near` | 予算のソフトリミット到達 | まだ止めない |
 | `window_soon` | 禁止時間帯の開始が `window.lead_minutes` 分以内 | まだ止めない |
-| `budget_unavailable` | 予算を確認できない（LiteLLM から取得できない、`window_reset` の集計のベースラインを保存できない） | `budget.fail_mode` が `open` なら止めない、`closed` なら拒否 |
+| `budget_unavailable` | 予算を確認できない（LiteLLM から取得できない、`window_reset` の新しいウィンドウのベースラインを保存できない） | `budget.fail_mode` が `open` なら止めない、`closed` なら拒否 |
 | `normal` | 上のどれでもない | 止めない |
 
 `bypassed` と `inactive` のときも、`budget` と `window` には実際の値が入る。

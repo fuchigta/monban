@@ -10,7 +10,7 @@ import (
 	"github.com/fuchigta/monban/internal/state"
 )
 
-// ErrBaselineNotSaved は集計ウィンドウのベースラインを state.json に保存できないことを表す。
+// ErrBaselineNotSaved は新しい集計ウィンドウのベースラインを state.json に保存できないことを表す。
 // 保存できないと次のフックがまた今の累計から数え始め、実効 spend がいつまでも 0 付近になって上限が効かない。
 var ErrBaselineNotSaved = errors.New("window_reset の集計のベースラインを state.json に保存できません")
 
@@ -23,7 +23,8 @@ type Windowed struct {
 }
 
 // Get はカウンタを取得し、必要ならウィンドウを更新して実効 spend を返す。
-// 更新したウィンドウを保存できなければ ErrBaselineNotSaved を返す（扱いは fail_mode に従う）。
+// 新しいウィンドウを保存できなければ ErrBaselineNotSaved を返す（扱いは fail_mode に従う）。
+// LiteLLM 側のリセットを検出しただけなら、保存できなくても次のフックが同じ判断をやり直せるので、計算した値を返す。
 func (w *Windowed) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error) {
 	c := w.Cached
 	now := c.Now()
@@ -37,13 +38,16 @@ func (w *Windowed) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error)
 	}
 	counter, name := Counter(info)
 
+	started := startsWindow(cur, name, now, w.ResetMin)
 	win, eff, changed := ApplyWindow(cur, counter, name, fetchedAt, now, w.ResetMin)
 	// 書き込みは変化があるときだけ（毎回のフックで state.json を書かない）。
 	if changed {
 		save := func() error {
 			return c.Store.Update(func(s *state.State) {
 				// 他のフックプロセスが先に更新しているかもしれないので、読み直した値で計算し直す。
-				win, eff, changed = ApplyWindow(s.Windows[c.CacheKey], counter, name, fetchedAt, now, w.ResetMin)
+				latest := s.Windows[c.CacheKey]
+				started = startsWindow(latest, name, now, w.ResetMin)
+				win, eff, changed = ApplyWindow(latest, counter, name, fetchedAt, now, w.ResetMin)
 				if !changed {
 					return
 				}
@@ -55,7 +59,7 @@ func (w *Windowed) Get(ctx context.Context, fresh bool) (litellm.KeyInfo, error)
 		}
 		if save() != nil {
 			// 並行するフックとの競合で失敗しただけなら、やり直せば保存できるか、相手が保存したウィンドウを使える。
-			if err := save(); err != nil && changed {
+			if err := save(); err != nil && started {
 				return litellm.KeyInfo{}, fmt.Errorf("%w: %w", ErrBaselineNotSaved, err)
 			}
 		}
@@ -109,6 +113,11 @@ func NeedsRollover(cur *state.Window, now time.Time, resetMin int) bool {
 	return !now.Before(NextReset(cur.Start.In(now.Location()), resetMin))
 }
 
+// startsWindow は、カウンタ name の値で新しいウィンドウを始めるか（未記録・リセット時刻を過ぎた・カウンタの種類が変わった）。
+func startsWindow(cur *state.Window, name string, now time.Time, resetMin int) bool {
+	return NeedsRollover(cur, now, resetMin) || cur.Counter != name
+}
+
 // ApplyWindow は現在のウィンドウ cur とカウンタ値から、次のウィンドウ状態と実効 spend を求める。
 // fetchedAt はカウンタ値を取得した時刻。changed が true なら state を書き換える必要がある。
 //
@@ -117,7 +126,7 @@ func NeedsRollover(cur *state.Window, now time.Time, resetMin int) bool {
 //   - カウンタ < ベースライン で、ウィンドウ開始より前に取得した値: 古いキャッシュなので実効 0（state は変えない）。
 //   - カウンタ < ベースライン で、それ以外: LiteLLM 側でリセットされたとみなし、ベースラインを 0 にする（実効 = カウンタ）。
 func ApplyWindow(cur *state.Window, counter float64, name string, fetchedAt, now time.Time, resetMin int) (next state.Window, eff float64, changed bool) {
-	if NeedsRollover(cur, now, resetMin) || cur.Counter != name {
+	if startsWindow(cur, name, now, resetMin) {
 		return state.Window{Start: fetchedAt, Baseline: counter, Counter: name}, 0, true
 	}
 	if counter >= cur.Baseline {
