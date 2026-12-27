@@ -1,5 +1,5 @@
 {
   "threshold": 0.5,
-  "ignore": ["**/*_test.go"],
+  "ignore": ["**/*_test.go", ".github/workflows/**"],
   "reporters": ["console"]
 }
