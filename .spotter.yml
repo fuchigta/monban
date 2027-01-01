@@ -1,0 +1,59 @@
+# spotter (https://github.com/fuchigta/spotter) の設定。コミット前のフックと
+# CI の .github/workflows/spotter.yml で同じ検査を使う。
+# 上げるときは、ワークフローの SPOTTER_VERSION と SPOTTER_SHA256 も一緒に上げる。
+required_version: v0.13.0
+
+checks:
+  # build と chore は Dependabot も使う（build は .github/dependabot.yml の prefix）。
+  commit-subject:
+    type: commit-subject
+    allowed_types: [feat, fix, perf, refactor, docs, test, build, ci, chore, revert]
+
+  # .gitignore は git add -f で素通りするので、ローカルの状態・設定はここでも止める。
+  # 設定例を置くなら config.example.toml のような別名にする（.gitignore も config.toml を無視する）。
+  # max_bytes は、文書とソースだけのこのリポジトリに入るはずのない大きさ（ビルドしたバイナリなど）を止める。
+  unwanted-files:
+    type: unwanted-files
+    max_bytes: 102400
+    deny:
+      - { paths: '**/state.json', reason: 'ローカルの状態' }
+      - { paths: '**/config.toml', reason: 'ローカルの設定' }
+      - { paths: '**/*.bak', reason: 'バックアップ' }
+      - { paths: '**/cover.out', reason: 'カバレッジの計測結果' }
+      - { paths: '**/.env', reason: '環境変数・シークレット' }
+      - { paths: '**/.env.*', reason: '環境変数・シークレット' }
+      - { paths: '**/*.pem', reason: '秘密鍵' }
+      - { paths: '**/*.key', reason: '秘密鍵' }
+
+  doc-links:
+    type: doc-links
+
+  # 検査を緩める変更には、理由付きの免除トレーラを求める。
+  config-guard:
+    type: config-guard
+
+  # 差分の行だけを見るので、既存の行は対象にならない。
+  diff-content:
+    type: diff-content
+    deny:
+      - { pattern: '^<{7}|^={7}|^>{7}', reason: 'コンフリクトマーカー' }
+      - { pattern: '//\s*nolint', reason: 'lint エラーの抑制', paths: '**/*.go' }
+      - { pattern: '\bt\.Skip(Now)?\(', reason: 'テストのスキップ残し', paths: '**/*_test.go' }
+      - { pattern: '^\s*func Test\w+\(', reason: 'テストの削除', on: removed, paths: '**/*_test.go', net: true }
+      # 以下は古くなりやすいコメントを止める。spotter 自身の .spotter.yml から移植した。
+      # 変更の経緯はコミットメッセージに残す
+      - { pattern: '//.*(元々|もともと)は', reason: 'コメントに変更の経緯を書かない', paths: '**/*.go' }
+      - { pattern: '^\s*#.*(元々|もともと)は', reason: 'コメントに変更の経緯を書かない', paths: '**/*.{yml,yaml,sh,toml}' }
+      # 今の状態を前提にした書き方は、コードが変わっても直されずに残る
+      - { pattern: '//.*(現状|現在は|当面|とりあえず|ひとまず)', reason: 'コメントに今の状態を前提にした書き方をしない', paths: '**/*.go' }
+      - { pattern: '^\s*#.*(現状|現在は|当面|とりあえず|ひとまず)', reason: 'コメントに今の状態を前提にした書き方をしない', paths: '**/*.{yml,yaml,sh,toml}' }
+      # 個数は対象を足し引きしたときに直し忘れる。「1 件ごと」「0 件なら」のような数え方や条件の
+      # 説明と、「以上」「まで」「目」が続く上限や順番は外す
+      - { pattern: '//.*(テスト(ケース)?|検査|スキル|ミュータント)\s*[はがを]?\s*([2-9２-９]|[1-9１-９][0-9０-９]+)\s*(件|本|個|種類)([^以未目まずご]|$)', reason: 'コメントにテストや検査の個数を書かない', paths: '**/*.go' }
+      - { pattern: '^\s*#.*(テスト(ケース)?|検査|スキル|ミュータント)\s*[はがを]?\s*([2-9２-９]|[1-9１-９][0-9０-９]+)\s*(件|本|個|種類)([^以未目まずご]|$)', reason: 'コメントにテストや検査の個数を書かない', paths: '**/*.{yml,yaml,sh,toml}' }
+      - { pattern: '//.*([2-9２-９]|[1-9１-９][0-9０-９]+)\s*(件|本|個|種類)の(組み込み)?(テスト(ケース)?|検査|スキル|ミュータント)', reason: 'コメントにテストや検査の個数を書かない', paths: '**/*.go' }
+      - { pattern: '^\s*#.*([2-9２-９]|[1-9１-９][0-9０-９]+)\s*(件|本|個|種類)の(組み込み)?(テスト(ケース)?|検査|スキル|ミュータント)', reason: 'コメントにテストや検査の個数を書かない', paths: '**/*.{yml,yaml,sh,toml}' }
+      # 測った値はコミットメッセージか測るスクリプトの出力に任せる。「実測に余裕を足す」のような
+      # 閾値の決め方の説明は、値の転記ではないので外す
+      - { pattern: '//.*(実測|計測値|測定値)(の?(最大|最小|平均)?値|結果)?\s*(は|:|：)[^。、をにへがと第]{0,10}[0-9０-９]', reason: 'コメントに実測値を転記しない', paths: '**/*.go' }
+      - { pattern: '^\s*#.*(実測|計測値|測定値)(の?(最大|最小|平均)?値|結果)?\s*(は|:|：)[^。、をにへがと第]{0,10}[0-9０-９]', reason: 'コメントに実測値を転記しない', paths: '**/*.{yml,yaml,sh,toml}' }
