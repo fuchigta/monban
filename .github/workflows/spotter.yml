@@ -1,0 +1,54 @@
+name: spotter
+
+# コミットの件名と差分を spotter (https://github.com/fuchigta/spotter) で検査する。
+# 何を見るかとその根拠は .spotter.yml にある。手元のフックを通らなかったコミットもここで拾う。
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# 同じ PR に続けて push したら、古い実行をキャンセルして最新のコミットだけを検査する。
+# group の決め方の理由は ci.yml のコメントにある。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  spotter:
+    name: spotter
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # 版を上げるときは、SPOTTER_SHA256 と .spotter.yml の required_version も一緒に上げる。
+      # SPOTTER_SHA256 には、リリースに添付された spotter-linux-amd64.sha256 の値を書く。
+      # 実行時に .sha256 を取得しないのは、添付ファイルごと差し替えられても気付けるようにするため。
+      SPOTTER_VERSION: v0.13.0
+      SPOTTER_SHA256: 3c42ed85b9701f4b1d377ce8b790708159056b00828f63fe6ad816170ea7327b
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 比較元のコミットをたどるために全履歴が要る。浅いと直近のコミットしか検査されない。
+          fetch-depth: 0
+
+      - name: install spotter
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bin/spotter" \
+            "https://github.com/fuchigta/spotter/releases/download/${SPOTTER_VERSION}/spotter-linux-amd64"
+          echo "${SPOTTER_SHA256}  $RUNNER_TEMP/bin/spotter" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/spotter"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: spotter doctor
+        run: spotter doctor
+
+      - name: spotter range
+        run: |
+          range="$(spotter range)"
+          echo "$range"
+          echo "RANGE=$range" >> "$GITHUB_ENV"
+
+      - name: spotter check
+        run: spotter check --range "$RANGE"
