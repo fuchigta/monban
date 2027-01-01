@@ -36,4 +36,13 @@ Claude Code のフックとして動く Go のシングルバイナリです。�
 
 ## コミット
 
-Conventional Commits 形式で、要約は日本語です。検査で強制しているものではなく、これまでの慣習です。
+Conventional Commits 形式で、要約は日本語です。形式と type は [spotter](https://github.com/fuchigta/spotter) が検査し、CI（`.github/workflows/spotter.yml`）で落ちます。要約が日本語であることは検査しておらず、慣習です（Dependabot のコミットは英語のままです）。
+
+spotter は、入れてはいけないファイル、文書のリンク切れ、差分に足した行（スキップしたテスト、個数・実測値・今の状態を書いたコメントなど）も見ます。対象と理由は `.spotter.yml` が正です。
+
+手元で同じ検査を回すには、[リリース](https://github.com/fuchigta/spotter/releases)から `.spotter.yml` の `required_version` と同じ版のバイナリを取得し、添付の `.sha256` で確かめて、`spotter` の名前で PATH に置きます。
+
+- コミットと push のたびに検査する: `spotter hooks install`（リポジトリにフックは入れていないので、クローンごとに実行する。`.githooks/` に作られ、`core.hooksPath` が設定される）
+- PR の範囲をまとめて検査する: `spotter check --range origin/main..HEAD`
+
+コミットごとに見る検査は、後のコミットで直しても通りません。違反したコミット自体を直します。
