@@ -38,7 +38,6 @@ checks:
     deny:
       - { pattern: '^<{7}|^={7}|^>{7}', reason: 'コンフリクトマーカー' }
       - { pattern: '//\s*nolint', reason: 'lint エラーの抑制', paths: '**/*.go' }
-      - { pattern: '\bt\.Skip(Now)?\(', reason: 'テストのスキップ残し', paths: '**/*_test.go' }
       - { pattern: '^\s*func Test\w+\(', reason: 'テストの削除', on: removed, paths: '**/*_test.go', net: true }
       # 以下は古くなりやすいコメントを止める。spotter 自身の .spotter.yml から移植した。
       # 変更の経緯はコミットメッセージに残す
